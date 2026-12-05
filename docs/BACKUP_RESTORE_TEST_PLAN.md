@@ -1,103 +1,290 @@
 # VideoRisk v2.0 — Backup & Restore Test Plan (Staging)
 
+> **Canonical Technical Source:** This document is the **single canonical source** for VideoRisk v2.0 backup creation, integrity verification, synchronized restoration, and failure rollback procedures. `docs/STAGING_DEPLOYMENT_RUNBOOK.md` (Section 10) and `docs/DEPLOYMENT_AND_HOSTING.md` (Section 6) reference these procedures directly rather than maintaining duplicate command sequences.
+>
 > **Honest Reporting Rule:** Isolated offline tests in `tests/backup_rotation_and_recovery_verification.test.ts` validate `SqliteStorageRepository.createBackup`, `restoreBackup`, and `BackupManagerService` logic inside temporary directories only.
 > Full host-volume backup, `uploads/` archive recovery, container restart, and media playback drills on the **Staging Cloud Host** remain **`NOT VERIFIED`** until actually executed against `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` with captured evidence.
 
 ---
 
-## 1. Backup Pairing & Consistency Contract
+## 1. Backup Pairing, Consistency & Filesystem Contract
 
-VideoRisk v2.0 splits persistent state across two host volumes:
+VideoRisk v2.0 splits persistent state across two host storage paths:
 1. **SQLite Database (`/var/lib/videorisk-staging/data` -> `/app/data`)**: `videorisk.db`, plus active WAL/SHM sidecars (`videorisk.db-wal`, `videorisk.db-shm`).
-2. **Uploaded & Derived Media (`/var/lib/videorisk-staging/uploads` -> `/app/uploads`)**: original uploaded videos (`videorisk_*.mp4`), thumbnails (`thumb_*.jpg`), `proxies/`, `frames/`, and `ocr_frames/`.
+2. **Uploaded & Derived Media (`/var/lib/videorisk-staging/uploads` -> `/app/uploads`)**: original uploaded videos (`videorisk_*.mp4`), thumbnails (`thumb_*.jpg`), `proxies/`, `frames/`, `ocr_frames/`, and any hidden/dotfile entries created inside the uploads tree.
 
-**Mandatory Invariants:**
-- Never claim `uploads/` are protected by a database-only snapshot.
-- Every backup bundle MUST record a UTC timestamp, identifiable `BACKUP_VERSION`, schema migration version (`>= 16`), container image reference, non-secret config reference, and `SHA256SUMS`.
-- Before overwriting host volumes during a restore, ALWAYS capture a full pre-restore safety snapshot of **both** `data/videorisk.db*` and `uploads/`.
-- Host backup files and directories must enforce restricted permissions (`chmod 700` on backup dirs, `chmod 600` on `.db`, `uploads.tar.gz`, `manifest.json`, and `SHA256SUMS`) because SQLite stores `sessions.token` and user records.
+### A. Cross-Store Consistency Requirements (Database + `uploads/`)
+- **Why Live Online `.backup` Is NOT Pair-Consistent:** SQLite `sqlite3 .backup` / `SqliteStorageRepository.createBackup` (`VACUUM INTO`) produces an internally consistent SQLite file, but it does **not** lock or snapshot `/app/uploads`. While the container is running, HTTP uploads (`POST /api/uploads`), `JobOrchestrator` (`proxies/`, `frames/`, `ocr_frames/`), scan/account deletions (`DELETE /api/scans/:id`, `DELETE /api/auth/account`), or `RetentionService` cleanups can mutate `uploads/` and SQLite rows between the DB backup and the `tar` archive.
+- **Checksums Do Not Prove Cross-Store Consistency:** Matching `SHA256SUMS` and `EXPECTED_UPLOADS.sha256` proves only bit-level integrity of each archived artifact individually—it does **not** prove the DB snapshot and `uploads.tar.gz` represent the same point in time.
+- **Mandatory Quiescence Rule:** To guarantee a consistent database-and-uploads backup pair, **quiesce all application writes and file mutations** (`docker stop -t 15 videorisk-staging`) before taking the DB snapshot and keep the writer stopped until `uploads/` archiving completes. *(Platform assumption: the only live alternative without stopping the container is an atomic, crash-consistent multi-volume/subvolume snapshot provided by the Cloud Host storage layer capturing both volumes at the exact same instant; if that capability is unavailable or unverified, stopping the container is mandatory.)*
+
+### B. Operating Conditions & Filesystem Assumptions
+- **Execution Host:** Commands run on the **Cloud Host** (`sqlite3`, `tar`, `gzip`, `sha256sum`, `find`, `mountpoint`), **not** inside the slim `runner` container.
+- **Single-Writer Constraint:** Deploy and restore strictly as `replicas: 1` on durable POSIX block storage (never NFS/SMB, which breaks SQLite WAL locking).
+- **Same-Filesystem Atomicity (`rename(2)`):** POSIX `mv` is atomic **only within the same filesystem / mountpoint** and cannot `rename(2)` an active mountpoint directory (`EBUSY`). Before running a restore, verify whether `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` are on a shared host filesystem or separate block-volume mountpoints.
+- **Permissions:** Backup directories use mode `700`; `.db`, `uploads.tar.gz`, `manifest.json`, and `SHA256SUMS` use mode `600` (because SQLite stores `sessions.token` and user data). Runtime host data/upload volumes require UID/GID `1000:1000` (`node`).
 
 ---
 
-## 2. Backup & Restore Test Cases
+## 2. Canonical Backup, Verification, Atomic Restore & Rollback Procedures
 
-### BR-01: Consistent Database Backup (SQLite `.db` + WAL/SHM Handling + Metadata)
-- **Objective:** Verify backup creates a self-consistent SQLite snapshot without corrupting live WAL transactions and captures cold WAL/SHM files when quiesced.
-- **Preconditions:** Staging container running with at least 1 registered user, 1 completed scan, 1 billing/credit row, and non-empty WAL activity.
-- **Execution (on Cloud Host — see `docs/STAGING_DEPLOYMENT_RUNBOOK.md` Section 10A):**
-  1. Run online backup:
-     ```bash
-     TS=$(date -u +%Y%m%dT%H%M%SZ)
-     BACKUP_VERSION="staging_${TS}_drill"
-     BACKUP_DIR="/var/backups/videorisk-staging/${BACKUP_VERSION}"
-     mkdir -p "${BACKUP_DIR}/db_raw_copy" && chmod 700 "${BACKUP_DIR}"
-     sqlite3 /var/lib/videorisk-staging/data/videorisk.db ".backup '${BACKUP_DIR}/videorisk.db'"
-     chmod 600 "${BACKUP_DIR}/videorisk.db"
-     ```
-  2. For a cold/quiesced backup test window (`docker stop -t 15 videorisk-staging`), verify `cp -a /var/lib/videorisk-staging/data/videorisk.db* "${BACKUP_DIR}/db_raw_copy/"` preserves `.db`, `.db-wal`, and `.db-shm` if present.
-  3. Generate `manifest.json` containing `backupVersion`, `createdAtUtc`, `environment`, `containerImage`, `schemaMigrationVersion`, `envFileReference` (path only, zero secrets), and `includesWalShmColdCopy`.
-- **Expected Result:** `${BACKUP_DIR}/videorisk.db` and `manifest.json` created with mode `600`; zero lock errors or truncation against active Staging DB.
-- **Evidence Required:** `ls -la "${BACKUP_DIR}"` output + redacted `manifest.json` contents.
+### 2A. Coordinated Backup Creation (Quiesced Maintenance Window)
+
+Execute on the **Cloud Host** before Staging upgrades, schema migrations, or scheduled maintenance backups:
+
+```bash
+set -euo pipefail
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+IMAGE_TAG=$(docker inspect -f '{{.Config.Image}}' videorisk-staging 2>/dev/null || echo 'stopped_or_unknown')
+BACKUP_VERSION="staging_${TS}_$(printf '%s' "${IMAGE_TAG}" | tr '/:' '_')"
+BACKUP_DIR="/var/backups/videorisk-staging/${BACKUP_VERSION}"
+DATA_HOST_DIR="/var/lib/videorisk-staging/data"
+UPLOADS_HOST_DIR="/var/lib/videorisk-staging/uploads"
+
+mkdir -p "${BACKUP_DIR}/db_raw_copy"
+chmod 700 "${BACKUP_DIR}" "${BACKUP_DIR}/db_raw_copy"
+
+# 1. MANDATORY QUIESCENCE: Stop container cleanly (>=15s grace for SIGTERM drain) so
+#    SQLite writes, JobOrchestrator, HTTP uploads, and RetentionService are all halted.
+docker stop -t 15 videorisk-staging
+if docker ps -q -f "name=^videorisk-staging$" | grep -q .; then
+  echo "ERROR: videorisk-staging is still running; aborting to prevent skewed backup." >&2
+  exit 1
+fi
+
+# 2. Capture cold SQLite .db + -wal + -shm sidecars as a raw fallback copy while stopped
+cp -a "${DATA_HOST_DIR}/videorisk.db"* "${BACKUP_DIR}/db_raw_copy/"
+chmod 600 "${BACKUP_DIR}/db_raw_copy/"* 2>/dev/null || true
+
+# 3. Create standalone checkpointed SQLite snapshot from the quiesced database
+sqlite3 "${DATA_HOST_DIR}/videorisk.db" ".backup '${BACKUP_DIR}/videorisk.db'"
+chmod 600 "${BACKUP_DIR}/videorisk.db"
+
+# 4. Record uploads inventory & archive ENTIRE uploads directory while container remains stopped
+#    (tar archives subdirectories and hidden dotfiles inside uploads/ together)
+(cd /var/lib/videorisk-staging && find uploads -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256")
+chmod 600 "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256"
+tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
+chmod 600 "${BACKUP_DIR}/uploads.tar.gz"
+
+# 5. Query schema version read-only & write metadata (no secrets)
+SCHEMA_VERSION=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+cat > "${BACKUP_DIR}/manifest.json" <<EOF
+{
+  "backupVersion": "${BACKUP_VERSION}",
+  "createdAtUtc": "${TS}",
+  "environment": "staging",
+  "quiescedWriter": true,
+  "containerImage": "${IMAGE_TAG}",
+  "schemaMigrationVersion": ${SCHEMA_VERSION},
+  "envFileReference": "/etc/videorisk/staging.env (stored separately; secrets omitted)",
+  "databaseSource": "${DATA_HOST_DIR}/videorisk.db",
+  "uploadsSource": "${UPLOADS_HOST_DIR}",
+  "includesWalShmColdCopy": true
+}
+EOF
+chmod 600 "${BACKUP_DIR}/manifest.json"
+
+# 6. Generate SHA-256 manifest over backup artifacts
+(cd "${BACKUP_DIR}" && sha256sum videorisk.db uploads.tar.gz manifest.json EXPECTED_UPLOADS.sha256 > SHA256SUMS && chmod 600 SHA256SUMS)
+
+# 7. Run full Section 2B integrity verification before restarting container (or after restarting if minimizing downtime)
+# Restart container once archiving is complete: docker start videorisk-staging
+```
+
+### 2B. Integrity Verification (Read-Only Checks Before Any Restore)
+
+Run against `${BACKUP_DIR}` before trusting a backup or modifying host volumes:
+
+```bash
+set -euo pipefail
+# Requires BACKUP_DIR=/var/backups/videorisk-staging/<chosen_backup_version>
+(cd "${BACKUP_DIR}" && sha256sum -c SHA256SUMS)
+gzip -t "${BACKUP_DIR}/uploads.tar.gz"
+tar -tzf "${BACKUP_DIR}/uploads.tar.gz" >/dev/null
+
+test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
+FK_VIOLATIONS=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;")
+test -z "${FK_VIOLATIONS}"
+
+SCHEMA_VERSION=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+test "${SCHEMA_VERSION}" -ge 16
+
+# Verify all 25 core tables required by src/server/services/backupManagerService.ts exist
+TABLE_COUNT=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('schema_migrations','users','sessions','password_resets','rate_limits','uploads','channel_profiles','scans','job_queue','reports','evidence','comparisons','usage_ledger','webhook_events','subscriptions','credit_transactions','channel_intelligence','stripe_payments','stripe_refunds','analytics_events','billing_audit_archive','video_fingerprints','detection_history','policy_versions','outcome_feedback');")
+test "${TABLE_COUNT}" -eq 25
+```
+
+> Note: If `sqlite3` CLI is absent on the Cloud Host, run equivalent read-only SQLite checks via host Node 22 (`node:sqlite` `DatabaseSync`), or install `sqlite3` on the host.
+
+### 2C. Synchronized Atomic Restore Procedure (Temp Stage -> Pre-Activation Verify -> Safe Swap)
+
+Execute strictly in order on the **Cloud Host** during an authorized Staging recovery:
+
+1. **Quiesce Running Container**:
+   ```bash
+   docker stop -t 15 videorisk-staging || true
+   if docker ps -q -f "name=^videorisk-staging$" | grep -q .; then
+     echo "ERROR: Stop videorisk-staging completely before restore." >&2
+     exit 1
+   fi
+   ```
+2. **Verify Target Backup Bundle Before Touching Host Volumes**:
+   Run **all checks in Section 2B** against `${BACKUP_DIR}` cleanly before continuing.
+3. **Preserve Previous Working State First (`SAFETY_DIR`)**:
+   Keep the existing database, WAL/SHM sidecars, and full `uploads/` (including hidden files) intact in `${SAFETY_DIR}` until post-restore verification passes:
+   ```bash
+   set -euo pipefail
+   TS=$(date -u +%Y%m%dT%H%M%SZ)
+   DATA_HOST_DIR="/var/lib/videorisk-staging/data"
+   UPLOADS_HOST_DIR="/var/lib/videorisk-staging/uploads"
+   SAFETY_DIR="/var/backups/videorisk-staging/pre_restore_${TS}"
+
+   mkdir -p "${SAFETY_DIR}/data"
+   chmod 700 "${SAFETY_DIR}" "${SAFETY_DIR}/data"
+   cp -a "${DATA_HOST_DIR}/videorisk.db"* "${SAFETY_DIR}/data/" 2>/dev/null || true
+   tar -czf "${SAFETY_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
+   chmod 600 "${SAFETY_DIR}/uploads.tar.gz"
+   gzip -t "${SAFETY_DIR}/uploads.tar.gz"
+   (cd "${SAFETY_DIR}" && find data uploads.tar.gz -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > SHA256SUMS && chmod 600 SHA256SUMS)
+   ```
+4. **Restore Into Same-Filesystem Temporary Locations & Verify Before Activation**:
+   - Stage the DB on the **same filesystem** as `${DATA_HOST_DIR}/videorisk.db` so final activation uses an atomic POSIX `rename(2)`.
+   - Stage `uploads/` into a clean temporary directory on the **same filesystem** as `${UPLOADS_HOST_DIR}` (`! mountpoint -q` uses `/var/lib/videorisk-staging/.uploads_restore_stage_${TS}`; if `${UPLOADS_HOST_DIR}` is an independent block-volume mountpoint, stage inside `${UPLOADS_HOST_DIR}/.uploads_restore_stage_${TS}` so moving entries stays on the same filesystem):
+   ```bash
+   set -euo pipefail
+   # a. Stage & verify SQLite DB inside DATA_HOST_DIR (same filesystem as live videorisk.db)
+   DB_STAGE="${DATA_HOST_DIR}/.restore_stage_${TS}"
+   mkdir -p "${DB_STAGE}"
+   chmod 700 "${DB_STAGE}"
+   cp -p "${BACKUP_DIR}/videorisk.db" "${DB_STAGE}/videorisk.db"
+   chmod 600 "${DB_STAGE}/videorisk.db"
+   chown 1000:1000 "${DB_STAGE}/videorisk.db"
+
+   test "$(sqlite3 -readonly "${DB_STAGE}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
+   test -z "$(sqlite3 -readonly "${DB_STAGE}/videorisk.db" "PRAGMA foreign_key_check;")"
+   test "$(sqlite3 -readonly "${DB_STAGE}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")" -ge 16
+
+   # b. Stage & verify uploads archive on the same filesystem as target uploads directory
+   if mountpoint -q "${UPLOADS_HOST_DIR}"; then
+     UPLOADS_IS_MOUNTPOINT=true
+     UPLOADS_STAGE_ROOT="${UPLOADS_HOST_DIR}/.uploads_restore_stage_${TS}"
+   else
+     UPLOADS_IS_MOUNTPOINT=false
+     UPLOADS_STAGE_ROOT="/var/lib/videorisk-staging/.uploads_restore_stage_${TS}"
+   fi
+   mkdir -p "${UPLOADS_STAGE_ROOT}"
+   chmod 700 "${UPLOADS_STAGE_ROOT}"
+   tar -xzf "${BACKUP_DIR}/uploads.tar.gz" -C "${UPLOADS_STAGE_ROOT}"
+   test -d "${UPLOADS_STAGE_ROOT}/uploads"
+   if [ -f "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256" ]; then
+     (cd "${UPLOADS_STAGE_ROOT}" && sha256sum -c "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256")
+   fi
+   chown -R 1000:1000 "${UPLOADS_STAGE_ROOT}/uploads"
+   ```
+5. **Activate Verified Database & Uploads (Atomic Same-FS DB Swap + Hidden-File-Safe Uploads Replacement)**:
+   ```bash
+   set -euo pipefail
+   # a. Quarantine previous DB + -wal/-shm sidecars inside same volume BEFORE activating staged DB
+   DB_PREV="${DATA_HOST_DIR}/.pre_restore_db_${TS}"
+   mkdir -p "${DB_PREV}" && chmod 700 "${DB_PREV}"
+   for f in "${DATA_HOST_DIR}/videorisk.db" "${DATA_HOST_DIR}/videorisk.db-wal" "${DATA_HOST_DIR}/videorisk.db-shm"; do
+     [ -e "${f}" ] && mv "${f}" "${DB_PREV}/"
+   done
+
+   # b. Atomic same-filesystem replacement of videorisk.db (no stale -wal/-shm left behind)
+   mv -f "${DB_STAGE}/videorisk.db" "${DATA_HOST_DIR}/videorisk.db"
+   rmdir "${DB_STAGE}"
+   chown 1000:1000 "${DATA_HOST_DIR}/videorisk.db"
+   chmod 600 "${DATA_HOST_DIR}/videorisk.db"
+
+   # c. Hidden-file-safe uploads replacement (never use `rm -rf uploads/*`)
+   if [ "${UPLOADS_IS_MOUNTPOINT}" = "false" ]; then
+     # Single-parent-FS atomic directory swap preserving previous working tree outside /app/uploads
+     mv "${UPLOADS_HOST_DIR}" "/var/lib/videorisk-staging/.uploads_prev_${TS}"
+     mv "${UPLOADS_STAGE_ROOT}/uploads" "${UPLOADS_HOST_DIR}"
+     rmdir "${UPLOADS_STAGE_ROOT}"
+   else
+     # Dedicated mountpoint (rename(2) on mountpoint fails EBUSY; previous state is verified in SAFETY_DIR):
+     # Remove all entries including hidden dotfiles except our temporary stage dir, then move all staged entries (including hidden files) in.
+     find "${UPLOADS_HOST_DIR}" -mindepth 1 -maxdepth 1 ! -name ".uploads_restore_stage_${TS}" -exec rm -rf -- {} +
+     find "${UPLOADS_STAGE_ROOT}/uploads" -mindepth 1 -maxdepth 1 -exec mv -t "${UPLOADS_HOST_DIR}" -- {} +
+     rmdir "${UPLOADS_STAGE_ROOT}/uploads" "${UPLOADS_STAGE_ROOT}"
+   fi
+   chown 1000:1000 "${DATA_HOST_DIR}" "${UPLOADS_HOST_DIR}"
+
+   # d. Final pre-boot integrity check on active DB path
+   test "$(sqlite3 -readonly "${DATA_HOST_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
+   ```
+6. **Start Container, Verify Consistency & Clean Up Temporary Quarantine Only After Pass**:
+   - Recreate/start single-replica `videorisk-staging` container mounting `${DATA_HOST_DIR}:/app/data` and `${UPLOADS_HOST_DIR}:/app/uploads`.
+   - Verify `/api/health/liveness` (`200`), `/api/health/readiness` (`200`, `checks.database.status === "healthy"`, `checks.storage.status === "healthy"`), user login, scan history, credit balance, and `/api/media/token` playback of restored media.
+   - **Only after all checks pass**, remove temporary in-volume quarantine directories (`rm -rf "${DB_PREV}" "/var/lib/videorisk-staging/.uploads_prev_${TS}"`), while keeping `${SAFETY_DIR}` under `/var/backups/videorisk-staging/`.
+
+### 2D. Rollback & Failure Handling
+
+- **Case 1 — Failure Before Activation (Steps 2, 3, or 4 fail):**
+  - Abort immediately without touching live `videorisk.db*` or `uploads/`.
+  - Remove incomplete temporary directories (`rm -rf "${DB_STAGE:-}" "${UPLOADS_STAGE_ROOT:-}"`).
+  - Original working DB and `uploads/` remain completely intact; start previous container if needed (`docker start videorisk-staging`).
+- **Case 2 — Failure During Activation or Post-Restore Verification (Step 5 or 6 fails):**
+  1. Immediately stop the container: `docker stop -t 15 videorisk-staging || true`.
+  2. Never leave a half-restored DB running against unmatched `uploads/`.
+  3. **Restore previous DB state:**
+     - If `${DB_PREV}` still exists cleanly on the volume: move any failed `videorisk.db*` aside and restore all files (`.db`, and matching `.db-wal`/`.db-shm` as an exact set) from `${DB_PREV}` back to `${DATA_HOST_DIR}/`.
+     - Otherwise, verify `${SAFETY_DIR}/SHA256SUMS` (`sha256sum -c`), stage `${SAFETY_DIR}/data/videorisk.db` via a temporary same-FS directory + atomic `mv` (and copy matching cold `-wal`/`-shm` sidecars from `${SAFETY_DIR}/data/` **only** as an exact set if cold-copied together, never mixing WAL/SHM across snapshots).
+  4. **Restore previous `uploads/` state:**
+     - If `/var/lib/videorisk-staging/.uploads_prev_${TS}` exists (non-mountpoint swap): move broken `uploads` aside cleanly and `mv "/var/lib/videorisk-staging/.uploads_prev_${TS}" "${UPLOADS_HOST_DIR}"`.
+     - Otherwise extract `${SAFETY_DIR}/uploads.tar.gz` into a temporary stage directory, clear broken `uploads/` entries using `find "${UPLOADS_HOST_DIR}" -mindepth 1 -maxdepth 1 ! -name '.uploads_restore_stage_*' -exec rm -rf -- {} +`, and move restored entries (including hidden dotfiles) via `find ... -exec mv -t "${UPLOADS_HOST_DIR}" -- {} +`.
+  5. Enforce `chown -R 1000:1000 "${DATA_HOST_DIR}" "${UPLOADS_HOST_DIR}"`, start the previous known-good image tag (`videorisk:staging-<previous-sha>`), confirm `/api/health/readiness` returns `200`, and replay any missed Stripe Test Mode webhooks from Stripe Dashboard.
+
+---
+
+## 3. Backup & Restore Test Cases
+
+### BR-01: Quiesced Consistent Database Backup (SQLite `.db` + WAL/SHM + `manifest.json`)
+- **Objective:** Verify backup stops active writers (`docker stop -t 15`), preserves cold WAL/SHM sidecars cleanly, and produces a standalone verified SQLite snapshot aligned with `uploads/` at the exact same stopped point in time.
+- **Preconditions:** Staging container running with at least 1 registered user, 1 completed scan, and 1 billing/credit row.
+- **Execution:** Run Steps 1–3 and Step 5 of **Section 2A** on the Cloud Host (`docker stop -t 15` -> cold `db_raw_copy` -> `.backup` -> `manifest.json`). Note explicitly that live `sqlite3 .backup` without stopping the container would leave a split-time window against `uploads/` and does **not** satisfy paired DB+uploads consistency.
+- **Expected Result:** Container stops cleanly; `${BACKUP_DIR}/db_raw_copy/` captures cold `.db*` files; `${BACKUP_DIR}/videorisk.db` and `manifest.json` (`quiescedWriter: true`) created with mode `600`.
+- **Evidence Required:** Stopped container confirmation + `ls -la "${BACKUP_DIR}"` output + redacted `manifest.json` contents.
 - **Current Status:** `NOT VERIFIED` (Host drill pending; `SqliteStorageRepository.createBackup` unit test verified offline).
 
-### BR-02: Complete Uploads Directory Backup
-- **Objective:** Verify every subdirectory and media artifact under `/var/lib/videorisk-staging/uploads` is archived cleanly alongside the DB snapshot.
-- **Steps:**
-  1. Record pre-backup upload file inventory and checksums:
-     ```bash
-     (cd /var/lib/videorisk-staging && find uploads -type f | sort | xargs sha256sum > "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256" && chmod 600 "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256")
-     ```
-  2. Archive the entire uploads tree:
-     ```bash
-     tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
-     chmod 600 "${BACKUP_DIR}/uploads.tar.gz"
-     ```
-  3. Confirm archive listing (`tar -tzf "${BACKUP_DIR}/uploads.tar.gz"`) includes source video (`videorisk_*.mp4`), thumbnail (`thumb_*.jpg`), `proxies/`, `frames/`, and `ocr_frames/` matching `scans` rows.
-- **Expected Result:** Archive succeeds with exit `0`, mode `600`, and 100% file parity against `EXPECTED_UPLOADS.sha256`.
+### BR-02: Complete Uploads Directory Backup (Within Same Quiesced Window)
+- **Objective:** Verify every file, subdirectory, and hidden entry under `/var/lib/videorisk-staging/uploads` is archived cleanly while the writer container remains stopped from `BR-01`.
+- **Execution:** Run Step 4 of **Section 2A** (`EXPECTED_UPLOADS.sha256` with null-delimited `find -print0 | xargs -0 -r`, `tar -czf uploads.tar.gz`) before restarting the container. Confirm archive listing (`tar -tzf "${BACKUP_DIR}/uploads.tar.gz"`) includes source video (`videorisk_*.mp4`), thumbnail (`thumb_*.jpg`), `proxies/`, `frames/`, `ocr_frames/`, and any hidden dotfiles matching `scans` rows.
+- **Expected Result:** Archive succeeds with exit `0`, mode `600`, and 100% file parity against `EXPECTED_UPLOADS.sha256` with zero concurrent file writes during archiving.
 - **Evidence Required:** File count parity (`tar -tzf` vs `find uploads -type f | wc -l`) and archive size.
 - **Current Status:** `NOT VERIFIED`
 
 ### BR-03: Backup Integrity & Schema Verification
-- **Objective:** Confirm all integrity, foreign key, archive, and SHA-256 verification checks pass read-only before relying on a backup.
-- **Steps (on Cloud Host):**
-  1. Generate and check manifest checksums:
-     ```bash
-     (cd "${BACKUP_DIR}" && sha256sum videorisk.db uploads.tar.gz manifest.json > SHA256SUMS && chmod 600 SHA256SUMS && sha256sum -c SHA256SUMS)
-     ```
-  2. Run read-only SQLite verification:
-     ```bash
-     test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
-     test -z "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;")"
-     test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")" -ge 16
-     ```
-  3. Confirm presence of all 25 core tables required by `REQUIRED_BACKUP_SCHEMA_TABLES` (`src/server/services/backupManagerService.ts`) and verify `gzip -t "${BACKUP_DIR}/uploads.tar.gz"`.
-- **Expected Result:** `SHA256SUMS` prints `OK` for every file; `PRAGMA integrity_check` returns `ok`; `PRAGMA foreign_key_check` is empty; migration version `>= 16`; `gzip -t` exits `0`.
-- **Evidence Required:** Full CLI output of `sha256sum -c`, `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `schema_migrations`, and `gzip -t`.
+- **Objective:** Confirm all integrity, foreign key, archive, 25-table, migration version, and SHA-256 verification checks pass read-only before relying on a backup.
+- **Execution:** Run **Section 2B** on the Cloud Host (`sha256sum -c SHA256SUMS`, `gzip -t`, `tar -tzf >/dev/null`, `PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, `schema_migrations >= 16`, `25` required tables). Note that `SHA256SUMS` passing proves artifact integrity only; pair consistency comes from `BR-01`/`BR-02` quiescence (`quiescedWriter: true`).
+- **Expected Result:** `SHA256SUMS` prints `OK` for every file; SQLite integrity and schema checks pass; archive test exits `0`.
+- **Evidence Required:** Full CLI output of **Section 2B** checks.
 - **Current Status:** `NOT VERIFIED`
 
 ### BR-04: Negative / Corruption & Safety Rejection Checks
-- **Objective:** Verify corrupted, truncated, or schema-incomplete backups fail closed before overwriting live volumes.
+- **Objective:** Verify corrupted, truncated, or schema-incomplete backups fail closed in temporary staging before overwriting live volumes.
 - **Steps (on temporary copy in `/tmp` — NEVER against live Staging volumes):**
   1. Copy `${BACKUP_DIR}` to `/tmp/vr_corrupt_test` and corrupt a byte in `videorisk.db` and `uploads.tar.gz`.
-  2. Verify `sha256sum -c SHA256SUMS`, `PRAGMA integrity_check`, and `gzip -t` reject the tampered copy with non-zero exit codes.
+  2. Verify `sha256sum -c SHA256SUMS`, `PRAGMA integrity_check`, and `gzip -t` reject the tampered copy with non-zero exit codes (matching Section `2C` Step 2/4 fail-closed abort before activation).
   3. Verify `SqliteStorageRepository.restoreBackup` / `backupManagerService.verifyRecoveryFromBackup` refuses symlinks, non-regular files, missing required tables (`25` core tables), migration `< 16`, and live `videorisk.db` overwrite targets during automated checks.
-- **Expected Result:** Every integrity gate fails closed cleanly; zero mutations occur on live data.
+- **Expected Result:** Every integrity gate fails closed cleanly; zero mutations occur on live data (Rollback Case 1 leaves active volumes untouched).
 - **Evidence Required:** Non-zero exit codes / explicit rejection error logs from `/tmp` test run (plus offline unit verification in `tests/backup_rotation_and_recovery_verification.test.ts`).
 - **Current Status:** Application unit logic **`PASS`** (offline isolated test); host CLI negative check on Staging backup **`NOT VERIFIED`**.
 
-### BR-05: Synchronized Restore Procedure (Simulated Data Loss Drill)
-- **Objective:** Prove synchronized recovery restores both SQLite state and matching `uploads/` files cleanly after simulated state mutation/loss.
-- **Preconditions:** Verified backup bundle from `BR-01`–`BR-03` (`BACKUP_DIR`). Staging drill window authorized (never run on Production).
-- **Steps (on Cloud Host — `docs/STAGING_DEPLOYMENT_RUNBOOK.md` Section 10B):**
+### BR-05: Synchronized Atomic Restore & Hidden-File Safety Drill
+- **Objective:** Prove synchronized recovery via temporary-staging verification, same-filesystem atomic DB swap, and hidden-file-safe `uploads/` replacement restores both DB state and `uploads/` cleanly (including a hidden test dotfile inside `uploads/`), and verify Rollback Case 2 if startup fails.
+- **Preconditions:** Verified quiesced backup bundle from `BR-01`–`BR-03` (`BACKUP_DIR`). Staging drill window authorized (never run on Production).
+- **Execution (follow Section 2C & Section 2D strictly on Cloud Host):**
   1. Record row counts (`users`, `scans`, `reports`, `uploads`, `credit_transactions`, `webhook_events`) and uploaded media filenames prior to mutation.
-  2. Stop container cleanly: `docker stop -t 15 videorisk-staging`.
-  3. Simulate post-backup loss/mutation (e.g., move current files aside or insert a disposable post-backup marker row + delete a test upload file in Staging volume **only after backup verification**).
-  4. Re-verify target `${BACKUP_DIR}` checksums, SQLite `PRAGMA integrity_check`, and `gzip -t uploads.tar.gz` **before** modifying target volumes.
-  5. Capture mandatory pre-restore safety snapshot of current state (BOTH `data/videorisk.db*` and `uploads.tar.gz` + `SHA256SUMS`).
-  6. Remove stale target DB and its `-wal`/`-shm` sidecars (`rm -f videorisk.db videorisk.db-wal videorisk.db-shm`).
-  7. Copy verified `${BACKUP_DIR}/videorisk.db` (`chmod 600`), clear `/var/lib/videorisk-staging/uploads/*`, extract `${BACKUP_DIR}/uploads.tar.gz` into `/var/lib/videorisk-staging`, and enforce `chown -R 1000:1000`.
-- **Expected Result:** Restored DB + `uploads/` match pre-drill backup checksums (`EXPECTED_UPLOADS.sha256`) 100%; stale WAL pages are NOT replayed onto restored DB; pre-restore safety copy exists intact.
-- **Evidence Required:** Pre-restore safety snapshot `SHA256SUMS` + post-restore `sha256sum -c EXPECTED_UPLOADS.sha256` output.
+  2. Stop container (`docker stop -t 15 videorisk-staging`).
+  3. Simulate post-backup loss/mutation (e.g., insert a disposable post-backup marker row, add/delete an upload file and a hidden `.drill_marker` dotfile inside `uploads/` **only after backup verification**).
+  4. Execute **Section 2C Steps 2–6** strictly in order (verify `BACKUP_DIR` -> capture `SAFETY_DIR` preserving previous DB/WAL/SHM and `uploads/` -> extract & verify inside same-FS temp staging directories -> atomically activate DB via same-FS `mv` -> replace `uploads/` cleanly removing/moving hidden dotfiles without `rm -rf .../*` -> boot & verify -> remove `.uploads_prev_*` / `.pre_restore_db_*` only after pass).
+  5. Confirm no stale post-backup marker rows or stray `.drill_marker` hidden files remain, and confirm `SAFETY_DIR` stays intact under `/var/backups/videorisk-staging/`.
+- **Expected Result:** Restored DB + `uploads/` match pre-drill backup checksums (`EXPECTED_UPLOADS.sha256`) 100%; stale WAL pages are NOT replayed; hidden files handled cleanly; previous state was preserved throughout verification.
+- **Evidence Required:** Pre-restore `SAFETY_DIR` `SHA256SUMS`, Section 2C verification output, and post-restore `sha256sum -c EXPECTED_UPLOADS.sha256` output.
 - **Current Status:** `NOT VERIFIED`
 
 ### BR-06: Restart, Health & End-to-End Media Persistence Verification
@@ -114,15 +301,15 @@ VideoRisk v2.0 splits persistent state across two host volumes:
 
 ---
 
-## 3. Recovery Sign-Off & Evidence Log
+## 4. Recovery Sign-Off & Evidence Log
 
 | Test ID | Scope | Offline Component Status | Live Staging Host Drill Status | Evidence Recorded |
 | :--- | :--- | :--- | :--- | :--- |
-| `BR-01` | SQLite `.db` + WAL/SHM + `manifest.json` Backup | `SqliteStorageRepository.createBackup` (`VACUUM INTO`, `0600`) verified in unit tests | **`NOT VERIFIED`** | Pending host backup run |
-| `BR-02` | Full `uploads/` Directory Archive | Not applicable (requires live uploads tree) | **`NOT VERIFIED`** | Pending host `tar -tzf` parity |
-| `BR-03` | `SHA256SUMS` + Integrity + FK + Schema `>= 16` | `verifyRecoveryFromBackup` verified in unit tests | **`NOT VERIFIED`** | Pending host verification log |
-| `BR-04` | Tamper / Missing-Table Rejection | Corrupted DB & schema fail-closed verified in isolated unit tests | **`NOT VERIFIED`** | Pending host `/tmp` tamper check |
-| `BR-05` | Synchronized DB + `uploads/` Restore | `SqliteStorageRepository.restoreBackup` verified in unit tests | **`NOT VERIFIED`** | Pending host restore drill |
+| `BR-01` | Quiesced SQLite `.db` + WAL/SHM + `manifest.json` Backup | `SqliteStorageRepository.createBackup` (`VACUUM INTO`, `0600`) verified in unit tests | **`NOT VERIFIED`** | Pending host backup run |
+| `BR-02` | Full `uploads/` Directory Archive (Quiesced Window) | Not applicable (requires live uploads tree) | **`NOT VERIFIED`** | Pending host `tar -tzf` parity |
+| `BR-03` | `SHA256SUMS` + Integrity + FK + Schema `>= 16` (25 tables) | `verifyRecoveryFromBackup` verified in unit tests | **`NOT VERIFIED`** | Pending host verification log |
+| `BR-04` | Tamper / Missing-Table Rejection Before Activation | Corrupted DB & schema fail-closed verified in isolated unit tests | **`NOT VERIFIED`** | Pending host `/tmp` tamper check |
+| `BR-05` | Temp-Staged Atomic DB + Hidden-File-Safe `uploads/` Restore & Rollback | `SqliteStorageRepository.restoreBackup` verified in unit tests | **`NOT VERIFIED`** | Pending host restore drill |
 | `BR-06` | Container Restart & Media Playback | Not applicable (requires running Staging container) | **`NOT VERIFIED`** | Pending post-restore HTTP/media proof |
 
 > **Drill Sign-Off Criterion:** Staging backup and restore readiness may only be marked **`VERIFIED`** once `BR-01` through `BR-06` have all passed on the target Staging host and all six evidence rows above are populated with timestamped operator logs.

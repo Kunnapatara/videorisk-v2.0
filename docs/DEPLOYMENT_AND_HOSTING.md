@@ -117,51 +117,20 @@ VideoRisk uses local **SQLite with WAL mode** (`DATABASE_PATH`, default `data/vi
 
 ---
 
-## 6. Backup & Restore Runbook
+## 6. Backup & Restore Summary (`docs/BACKUP_RESTORE_TEST_PLAN.md`)
 
-### A. Online SQLite Backup (`createBackup` / `VACUUM INTO`)
-VideoRisk provides transactional online SQLite backups via `SqliteStorageRepository.createBackup(backupFilePath)` (using SQLite `VACUUM INTO` inside `writeLock`, setting mode `0o600`, and validating `PRAGMA integrity_check` read-only on the generated snapshot) as well as inventory/rotation planning in `backupManagerService.ts`.
+> **Canonical Technical Procedure:** All operator host-level commands for coordinated DB + `uploads/` backups, integrity verification, temporary-staged atomic restoration, hidden-file-safe `uploads/` replacement, and failure rollback live in **`docs/BACKUP_RESTORE_TEST_PLAN.md`** (Sections `1` and `2A`–`2D`).
 
-For host/operator scheduled backups of **both database state and uploaded media** (executed on the **Cloud Host**, not inside the `runner` container, as `sqlite3` CLI is not bundled in the image):
-```bash
-TS=$(date -u +%Y%m%dT%H%M%SZ)
-BACKUP_DIR="/var/backups/videorisk/${TS}"
-mkdir -p "${BACKUP_DIR}"
-chmod 700 "${BACKUP_DIR}"
+### A. Built-In Application Backup & Recovery APIs (SQLite-Only Scope)
+VideoRisk provides transactional online SQLite snapshots via `SqliteStorageRepository.createBackup(backupFilePath)` (using SQLite `VACUUM INTO` inside `writeLock`, setting mode `0o600`, and validating `PRAGMA integrity_check` read-only) as well as backup inventory, schema validation (`25` core tables, migration version `>= 16`), dry-run rotation planning, and recovery verification in `src/server/services/backupManagerService.ts` (`restoreBackup` / `verifyRecoveryFromBackup`).
 
-# 1. Consistent online SQLite snapshot (checkpoints/serializes cleanly without copying raw live WAL)
-sqlite3 /var/lib/videorisk/data/videorisk.db ".backup '${BACKUP_DIR}/videorisk.db'"
-chmod 600 "${BACKUP_DIR}/videorisk.db"
+- **Consistency Boundary:** Online SQLite snapshots (`VACUUM INTO` or live `sqlite3 .backup`) protect **SQLite internal consistency only**—they do **not** synchronize `/app/uploads` while uploads, `JobOrchestrator` frame/proxy writes, deletions, or `RetentionService` cleanups are active. Matching checksums verify archive integrity, not DB-to-uploads temporal consistency.
 
-# 2. Verify snapshot integrity immediately
-sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;"   # must output: ok
-sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;" # must output nothing
-SCHEMA_VERSION=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
-
-# 3. Synchronize uploaded media & thumbnails (point-in-time archive paired with DB snapshot)
-tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk uploads
-chmod 600 "${BACKUP_DIR}/uploads.tar.gz"
-printf '{"backupVersion":"%s","createdAtUtc":"%s","schemaMigrationVersion":%s}\n' "${TS}" "${TS}" "${SCHEMA_VERSION}" > "${BACKUP_DIR}/manifest.json"
-chmod 600 "${BACKUP_DIR}/manifest.json"
-(cd "${BACKUP_DIR}" && sha256sum videorisk.db uploads.tar.gz manifest.json > SHA256SUMS && chmod 600 SHA256SUMS)
-```
-
-### B. Restore Procedure (Database + Uploads Synchronized Recovery)
-Always quiesce/stop the VideoRisk writer process before restoring files:
-1. Stop VideoRisk service (`docker stop -t 15 videorisk-staging` or `systemctl stop videorisk`) so zero writes occur.
-2. Verify backup checksums (`sha256sum -c SHA256SUMS`) and snapshot integrity (`PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, required 25 core tables & migration version `>= 16` verified via `SqliteStorageRepository.restoreBackup` / `backupManagerService.verifyRecoveryFromBackup`).
-3. Preserve a full safety copy of the current state (SQLite `.db`/`.db-wal`/`.db-shm` **and** `uploads/`) before replacing anything:
-   ```bash
-   SAFETY_DIR="/var/backups/videorisk/pre_restore_$(date -u +%Y%m%dT%H%M%SZ)"
-   mkdir -p "${SAFETY_DIR}/data"
-   chmod 700 "${SAFETY_DIR}"
-   cp -a /var/lib/videorisk/data/videorisk.db* "${SAFETY_DIR}/data/" || true
-   tar -czf "${SAFETY_DIR}/uploads.tar.gz" -C /var/lib/videorisk uploads
-   ```
-4. Atomically restore the verified SQLite snapshot to `/var/lib/videorisk/data/videorisk.db` and remove any stale `-wal`/`-shm` sidecars belonging only to the replaced database file (so SQLite does not replay old WAL pages onto the restored snapshot).
-5. Clear stale files under `/var/lib/videorisk/uploads` and extract matching `${BACKUP_DIR}/uploads.tar.gz` into `/var/lib/videorisk/` while ensuring UID/GID permissions match runtime (`chown -R 1000:1000`).
-6. Start VideoRisk in maintenance/staging verification or single-writer mode and check `GET /api/health/readiness` (`status === "ready"`, `checks.database.status === "healthy"`, `checks.storage.status === "healthy"`).
-7. **Failed-Restore Safety**: If verification fails at startup, stop immediately and restore `${SAFETY_DIR}/data/videorisk.db*` and `${SAFETY_DIR}/uploads.tar.gz` — never leave half-restored DB and unmatched `uploads/` active together.
+### B. Paired Host Backup, Restore & Rollback Requirements
+For full disaster-recovery and Staging operations, operators MUST run the canonical procedures in **`docs/BACKUP_RESTORE_TEST_PLAN.md`** on the **Cloud Host** (not inside the `runner` container, which omits `sqlite3`):
+1. **Coordinated Backup Creation (Section `2A`)**: Quiesce the single-replica writer (`docker stop -t 15`) across both the SQLite snapshot (`.db` + cold WAL/SHM) and full `uploads/` archiving unless the underlying host storage provides an atomic multi-volume snapshot.
+2. **Integrity Verification (Section `2B`)**: Verify `SHA256SUMS`, `gzip -t`, `tar -tzf`, `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `25` required tables, and `schema_migrations >= 16`.
+3. **Safe Atomic Restore & Failure Rollback (Sections `2C` & `2D`)**: Preserve previous working state in `SAFETY_DIR` first, extract and verify into same-filesystem temporary staging directories before activation, atomically swap `videorisk.db` via same-filesystem `mv` (cleaning stale WAL/SHM only on the replaced DB), replace `uploads/` safely including hidden dotfiles (`find -mindepth 1 -maxdepth 1`, zero `rm -rf .../*` wildcards), enforce `chown 1000:1000`, and roll back cleanly from preserved state if startup verification fails.
 
 ---
 
@@ -211,7 +180,7 @@ Always quiesce/stop the VideoRisk writer process before restoring files:
 
 1. **Application Code Rollback**:
    - Redeploy the previous known-good container tag (`docker pull/run videorisk:<previous-tag>`) or build commit; verify `GET /api/health/readiness` returns `200`.
-   - Note schema migrations are forward-only; if a release ran a destructive schema change (none planned), execute a paired DB + `uploads/` restore from pre-deploy backup (Section 6B).
+   - Note schema migrations are forward-only; if a release ran a destructive schema change (none planned), execute a paired DB + `uploads/` restore from pre-deploy backup per the canonical procedure in `docs/BACKUP_RESTORE_TEST_PLAN.md` (Sections `2C` & `2D`).
 2. **Billing / Webhook Incident Recovery**:
    - Stripe webhook processing is idempotent on `webhook_events.event_id`. If webhook delivery failed during downtime, replay missed events from the Stripe Dashboard (Events -> Resend webhook) after service recovery.
    - To halt paid checkouts temporarily without taking down scan history, revoke/rotate or remove `STRIPE_SECRET_KEY` and restart; billing routes fail closed cleanly while preserving read access to existing reports.

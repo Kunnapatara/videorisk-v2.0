@@ -170,7 +170,7 @@ Follow this 11-step sequence strictly in order before declaring Staging verified
 | **8. Test database and upload persistence** | Register user, upload short MP4, run scan to `COMPLETED`, verify signed `/api/media/token` stream and `401`/`403` unauthenticated block, restart container (`docker restart -t 15`), and confirm DB + uploads persist. | `[REQUIRES DEPLOYED STAGING HOST]` | Persistence Verified |
 | **9. Test payment integration** | Execute real Stripe Test Mode Checkout (`4242...`), webhook signature checks, renewal, portal cancel, and partial/full refund correlation per `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md` & `docs/STRIPE_TEST_MODE_RUNBOOK.md`. | `[REQUIRES EXTERNAL SERVICE & REAL CREDENTIALS]` | `NOT VERIFIED` offline |
 | **10. Test email delivery** | Trigger `POST /api/auth/forgot-password` via real Staging SMTP, verify `devResetToken` omission, inbox arrival, and `POST /api/auth/reset-password` session revocation per `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`. | `[REQUIRES EXTERNAL SERVICE & REAL CREDENTIALS]` | `NOT VERIFIED` offline |
-| **11. Test backup and restore** | Execute Section 10 backup (`videorisk.db` + WAL checkpoint + `uploads.tar.gz` + manifest + `SHA256SUMS`), integrity verification, simulated data modification/loss, full restore, and restart check per `docs/BACKUP_RESTORE_TEST_PLAN.md`. | `[REQUIRES CLOUD PROVIDER]` (recovery logic verified offline; host drill pending) | `NOT VERIFIED` offline |
+| **11. Test backup and restore** | Execute quiesced paired backup (`videorisk.db` + cold WAL/SHM + `uploads.tar.gz` + manifest + `SHA256SUMS`), integrity verification, simulated data modification/loss, temp-staged atomic restore, and restart check per canonical `docs/BACKUP_RESTORE_TEST_PLAN.md`. | `[REQUIRES CLOUD PROVIDER]` (recovery logic verified offline; host drill pending) | `NOT VERIFIED` offline |
 
 ---
 
@@ -234,128 +234,27 @@ Execute immediately after Staging container boot before declaring Staging verifi
 
 ## 10. Staging Backup, Rollback & Synchronized Restore Procedure
 
-> **Synchronization Principle:** Never restore a SQLite database without its matching `/app/uploads` archive (or restore `/app/uploads` out of sync with `scans`/`uploads` rows). Every backup bundle and pre-rollback snapshot MUST capture **both** SQLite state and `/var/lib/videorisk-staging/uploads`, plus version metadata and checksums.
-> **Host Tool Prerequisite:** Commands below run on the **Cloud Host** (not inside the `runner` container) and assume host `sqlite3`, `tar`, and `sha256sum`. If `sqlite3` CLI is unavailable on the host, install `sqlite3` or stop the container so WAL/SHM files can be archived consistently alongside `videorisk.db`.
+> **Canonical Technical Procedure:** **`docs/BACKUP_RESTORE_TEST_PLAN.md`** (Sections `1` and `2A`–`2D`) is the single authoritative command specification for coordinated backup creation, integrity verification, temporary-staged atomic restoration, hidden-file-safe `uploads/` replacement, and failure rollback. Do not maintain conflicting command copies here.
+>
+> **Why Container Quiescence Is Mandatory for Paired Backups:** Running `sqlite3 .backup` (`VACUUM INTO`) against a live container protects SQLite internal consistency only; concurrent uploads, `JobOrchestrator` artifacts, deletions, or retention cleanups can still mutate `/app/uploads` between the DB snapshot and `tar`, producing an inconsistent pair. Matching checksums verify artifact integrity only, not cross-store synchronization.
 
-### A. Paired Backup Procedure (Database + Uploads + Metadata + Verification)
+### A. Paired Backup Procedure Summary (`docs/BACKUP_RESTORE_TEST_PLAN.md` Section 2A & 2B)
 
-Execute before any Staging upgrade, schema migration, or scheduled backup window:
+Before any Staging upgrade, schema migration, or scheduled backup window, execute **Section 2A** and **Section 2B** of `docs/BACKUP_RESTORE_TEST_PLAN.md` on the **Cloud Host** (not inside the `runner` container, which omits `sqlite3`):
 
-```bash
-# Run on Cloud Host
-set -euo pipefail
-TS=$(date -u +%Y%m%dT%H%M%SZ)
-BACKUP_VERSION="staging_${TS}_$(docker inspect -f '{{.Config.Image}}' videorisk-staging 2>/dev/null | tr '/:' '_' || echo 'manual')"
-BACKUP_DIR="/var/backups/videorisk-staging/${BACKUP_VERSION}"
-DATA_HOST_DIR="/var/lib/videorisk-staging/data"
-UPLOADS_HOST_DIR="/var/lib/videorisk-staging/uploads"
+1. **Quiesce Writer Container**: Run `docker stop -t 15 videorisk-staging` so all SQLite writes, `JobOrchestrator` jobs, uploads, and retention cleanups cease cleanly *(unless your Cloud Host storage layer provides a verified atomic multi-volume snapshot capturing both `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` at the exact same instant)*.
+2. **Capture Coordinated Pair**: Capture cold `.db`/`.db-wal`/`.db-shm` copies + standalone `sqlite3 .backup` DB snapshot, `EXPECTED_UPLOADS.sha256`, full `uploads.tar.gz` archive (including hidden dotfiles), non-secret `manifest.json` (`quiescedWriter: true`), and `SHA256SUMS` with `0700`/`0600` permissions.
+3. **Verify Before Restarting / Trusting**: Run Section 2B checks (`sha256sum -c`, `gzip -t`, `tar -tzf`, read-only `PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, 25 core tables, `schema_migrations >= 16`).
 
-mkdir -p "${BACKUP_DIR}/db_raw_copy"
-chmod 700 "${BACKUP_DIR}"
+### B. Staging Rollback & Synchronized Restore Paths
 
-# 1. Consistent online SQLite backup (checkpoints WAL pages into a standalone consistent .db file)
-sqlite3 "${DATA_HOST_DIR}/videorisk.db" ".backup '${BACKUP_DIR}/videorisk.db'"
-chmod 600 "${BACKUP_DIR}/videorisk.db"
+If a Staging release fails Section 9 readiness, smoke tests, or introduces data/schema issues, execute strictly on the **Cloud Host**:
 
-# 2. If container is stopped (quiesced) or WAL/SHM sidecars exist during cold backup, also preserve raw .db/.db-wal/.db-shm
-#    Note: Only copy raw -wal/-shm when writer is stopped; .backup above is already standalone when online.
-if ! docker ps -q -f "name=^videorisk-staging$" | grep -q .; then
-  cp -a "${DATA_HOST_DIR}/videorisk.db"* "${BACKUP_DIR}/db_raw_copy/" 2>/dev/null || true
-fi
-
-# 3. Verify SQLite backup integrity, foreign keys, required 25 tables, and migration version >= 16
-test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
-FK_VIOLATIONS=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;")
-test -z "${FK_VIOLATIONS}"
-SCHEMA_VERSION=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
-test "${SCHEMA_VERSION}" -ge 16
-
-# 4. Archive the ENTIRE uploads directory (videos, thumbnails, proxies/, frames/, ocr_frames/)
-tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
-chmod 600 "${BACKUP_DIR}/uploads.tar.gz"
-gzip -t "${BACKUP_DIR}/uploads.tar.gz"
-
-# 5. Record backup metadata & non-secret config references
-cat > "${BACKUP_DIR}/manifest.json" <<EOF
-{
-  "backupVersion": "${BACKUP_VERSION}",
-  "createdAtUtc": "${TS}",
-  "environment": "staging",
-  "containerImage": "$(docker inspect -f '{{.Config.Image}}' videorisk-staging 2>/dev/null || echo 'stopped_or_unknown')",
-  "schemaMigrationVersion": ${SCHEMA_VERSION},
-  "envFileReference": "/etc/videorisk/staging.env (stored separately; secrets omitted)",
-  "databaseSource": "${DATA_HOST_DIR}/videorisk.db",
-  "uploadsSource": "${UPLOADS_HOST_DIR}",
-  "includesWalShmColdCopy": $(ls "${BACKUP_DIR}/db_raw_copy"/videorisk.db* >/dev/null 2>&1 && echo "true" || echo "false")
-}
-EOF
-chmod 600 "${BACKUP_DIR}/manifest.json"
-
-# 6. Generate SHA-256 integrity manifest
-(cd "${BACKUP_DIR}" && sha256sum videorisk.db uploads.tar.gz manifest.json > SHA256SUMS && chmod 600 SHA256SUMS)
-```
-
-### B. Staging Rollback & Restore Procedure (Exact Recovery Sequence)
-
-If a Staging release fails readiness, smoke tests, or introduces data/schema issues, execute strictly in this order on the **Cloud Host**:
-
-1. **Quiesce Running Container** (stop all SQLite writes and upload mutations):
-   ```bash
-   docker stop -t 15 videorisk-staging
-   ```
-2. **Capture Full Pre-Rollback Safety Snapshot (SQLite `.db`/`.db-wal`/`.db-shm` + entire `uploads/` + manifest)**:
-   ```bash
-   TS=$(date -u +%Y%m%dT%H%M%SZ)
-   SAFETY_DIR="/var/backups/videorisk-staging/pre_rollback_${TS}"
-   mkdir -p "${SAFETY_DIR}/data"
-   chmod 700 "${SAFETY_DIR}"
-   cp -a /var/lib/videorisk-staging/data/videorisk.db* "${SAFETY_DIR}/data/" 2>/dev/null || true
-   tar -czf "${SAFETY_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
-   (cd "${SAFETY_DIR}" && find data uploads.tar.gz -type f | sort | xargs sha256sum > SHA256SUMS && chmod 600 SHA256SUMS)
-   ```
-3. **Choose Rollback Scope**:
-   - **Code-only rollback (no schema or state corruption)**:
-     Remove the failed container (`docker rm videorisk-staging`) and start the previous known-good image tag (`videorisk:staging-<previous-sha>`) against the existing persistent volumes (single replica), then skip to Step 6.
-   - **Full state + uploads restore (paired DB + `uploads/` recovery)**:
-     Proceed cleanly through Steps 4–6 using a verified `BACKUP_DIR` from Section 10A.
-4. **Verify Target Backup Bundle Before Modifying Host Volumes**:
-   ```bash
-   # Set BACKUP_DIR=/var/backups/videorisk-staging/<chosen_backup_version>
-   (cd "${BACKUP_DIR}" && sha256sum -c SHA256SUMS)
-   test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
-   test -z "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;")"
-   gzip -t "${BACKUP_DIR}/uploads.tar.gz"
-   ```
-5. **Restore Database + Uploads Atomically in Exact Order**:
-   ```bash
-   # a. Remove stale DB and WAL/SHM sidecars belonging ONLY to the replaced DB file
-   rm -f /var/lib/videorisk-staging/data/videorisk.db \
-         /var/lib/videorisk-staging/data/videorisk.db-wal \
-         /var/lib/videorisk-staging/data/videorisk.db-shm
-
-   # b. Restore verified SQLite snapshot
-   cp -p "${BACKUP_DIR}/videorisk.db" /var/lib/videorisk-staging/data/videorisk.db
-   chmod 600 /var/lib/videorisk-staging/data/videorisk.db
-
-   # c. Restore matching uploads directory cleanly (replace corrupted uploads contents with archive)
-   rm -rf /var/lib/videorisk-staging/uploads/*
-   tar -xzf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging
-
-   # d. Enforce UID/GID 1000:1000 ownership matching non-root container user
-   chown -R 1000:1000 /var/lib/videorisk-staging/data /var/lib/videorisk-staging/uploads
-   ```
-6. **Start Target Container & Verify Consistency**:
-   ```bash
-   docker rm videorisk-staging || true
-   docker run -d \
-     --name videorisk-staging \
-     --restart unless-stopped \
-     -p 127.0.0.1:3000:3000 \
-     --env-file /etc/videorisk/staging.env \
-     -v /var/lib/videorisk-staging/data:/app/data \
-     -v /var/lib/videorisk-staging/uploads:/app/uploads \
-     videorisk:staging-<previous-sha>
-   ```
-   - Verify Section 9 Liveness (`200`) and Readiness (`200`, `checks.database.status === "healthy"`, `checks.storage.status === "healthy"`).
-   - Verify user login, scan history, credit balance, and playback of restored media via `/api/media/token`.
-   - If Stripe webhooks fired during downtime, replay missed events from Stripe Test Mode Dashboard after readiness returns `200`.
+1. **Code-Only Rollback (No Schema or State Corruption)**:
+   - Quiesce the failing container (`docker stop -t 15 videorisk-staging && docker rm videorisk-staging`).
+   - Start the previous known-good image tag (`videorisk:staging-<previous-sha>`) against the existing persistent volumes as a single replica (`replicas: 1`).
+   - Verify Section 9 Liveness (`200`), Readiness (`200`), login, and scan history.
+2. **Full Synchronized State + Uploads Restore (`docs/BACKUP_RESTORE_TEST_PLAN.md` Sections 2C & 2D)**:
+   - Follow **Section 2C** step-by-step: quiesce container -> verify target backup bundle (`SHA256SUMS`, SQLite integrity/schema, `gzip -t`) -> capture pre-restore `SAFETY_DIR` snapshot of previous `videorisk.db*` and `uploads/` -> extract and verify backup into **same-filesystem temporary staging directories** before activation -> atomically swap `videorisk.db` via same-filesystem `mv` (quarantining prior DB + `-wal`/`-shm` cleanly) -> replace `uploads/` safely including hidden dotfiles (`find -mindepth 1 -maxdepth 1`, never `rm -rf .../*`) -> start single-replica container -> verify Section 9 readiness and `/api/media/token` playback -> delete in-volume quarantine only after verification succeeds.
+   - If activation or post-restore startup fails, execute **Section 2D** rollback immediately using the preserved `${SAFETY_DIR}` / pre-restore state so a half-restored DB and unmatched `uploads/` are never left active.
+   - If Stripe Test Mode webhooks fired during maintenance downtime, replay missed events from the Stripe Dashboard after readiness returns `200`.
