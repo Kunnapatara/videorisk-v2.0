@@ -1,4 +1,4 @@
-# VideoRisk v1.0 — Stripe Test Mode End-to-End Verification Runbook (Staging WS4)
+# VideoRisk v2.0 — Stripe Test Mode End-to-End Verification Runbook (Staging WS4)
 
 > **Verification Boundary & Status Taxonomy:**
 > This project strictly enforces the following verification status labels and prohibits claiming `SYNTHETIC TEST PASS` as `REAL STRIPE DELIVERY VERIFIED`:

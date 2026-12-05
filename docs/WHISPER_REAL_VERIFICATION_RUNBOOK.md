@@ -1,4 +1,4 @@
-# VideoRisk v1.0 — Real Whisper Binary, Model & Human Speech Verification Runbook (WS5 & WS2)
+# VideoRisk v2.0 — Real Whisper Binary, Model & Human Speech Verification Runbook (WS5 & WS2)
 
 > **Verification Boundary Statement (Verified Locally vs Production):**
 > - **Verified Locally (Current Build/Verification Host):** Real native `whisper.cpp` (`whisper-cli` v1.9.6-dev, commit `95b3b2f855e09404499529228de15734cdeeb6a1`), real GGML model `/opt/whisper-models/ggml-base.en.bin` (`147,964,211` bytes, SHA-1 `137c40403d78fd54d454da0f9bd998f78703390c`, SHA-256 `a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002`), and real non-synthetic human speech fixture `tests/fixtures/speech/jfk_1961_inaugural_16k.wav` (11.0s Public Domain 1961 speech, SHA-256 `e39623e2c5d0e0013ab265d1e751c8aedae412ace9de5ab811d561ca9c9b57e1`) executed end-to-end via `npm run test:whisper:real` (`0.00%` WER, `recall=1`, `precision=1`), including MP4 -> FFmpeg 16kHz PCM WAV -> `whisper-cli`, `/api/health/readiness`, strict Ed25519 manifest attestation, and fail-closed error handling (corrupted media, missing model, timeout).

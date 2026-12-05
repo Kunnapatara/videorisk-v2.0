@@ -1,4 +1,4 @@
-# VideoRisk v1.0 — Moat Foundation Lifecycle, Versioning & Retention
+# VideoRisk v2.0 — Moat Foundation Lifecycle, Versioning & Retention
 
 This document defines the authoritative lifecycle, retention, tenant-isolation, and versioning model for all six components of the VideoRisk Moat Foundation and surrounding platform records.
 

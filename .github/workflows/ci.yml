@@ -86,3 +86,52 @@ jobs:
           npm run build
           test -f dist/index.html
           test -f dist-server/server.mjs
+
+  docker-build:
+    name: Docker Build & Runtime Verification
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Docker image
+        run: docker build -t videorisk:ci-verify .
+
+      - name: Verify non-root user, build artifacts, and native binaries inside container
+        run: |
+          docker run --rm videorisk:ci-verify sh -lc '
+            test "$(id -u)" -ne 0 &&
+            test -f /app/dist/index.html &&
+            test -f /app/dist-server/server.mjs &&
+            node -v &&
+            ffmpeg -version >/dev/null &&
+            ffprobe -version >/dev/null &&
+            tesseract --version >/dev/null &&
+            tesseract --list-langs | grep -qx "eng" &&
+            tesseract --list-langs | grep -qx "tha" &&
+            fc-match Sans >/dev/null
+          '
+
+      - name: Verify container boot and HTTP liveness endpoint (staging CI smoke check)
+        run: |
+          docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true
+          docker run -d --name videorisk-ci-smoke \
+            -e PORT=3000 \
+            -e NODE_ENV=production \
+            -e DEPLOYMENT_ENV=staging \
+            -e APP_BASE_URL=https://staging.ci.example.com \
+            -e PAYMENT_MODE=test \
+            -e MEDIA_TOKEN_SECRET=0123456789abcdef0123456789abcdef \
+            videorisk:ci-verify
+          trap 'docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 15); do
+            if docker exec videorisk-ci-smoke node -e "fetch('http://127.0.0.1:3000/api/health/liveness').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs videorisk-ci-smoke
+          exit 1
+

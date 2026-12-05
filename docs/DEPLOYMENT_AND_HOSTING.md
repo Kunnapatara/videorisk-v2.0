@@ -1,115 +1,219 @@
-# VideoRisk v1.0 — Production & Staging Deployment Guide
+# VideoRisk v2.0 — Deployment, Operations, Backup & Commercial Release Guide
 
-> **Deployment Boundary Notice:** This guide documents how to build, configure, and run VideoRisk on a single Node 22 host or container. Executing builds and local startup verification locally does NOT imply deployment to an external cloud hosting platform unless explicitly provisioned and verified there.
-
----
-
-## 1. Runtime & System Requirements
-
-- **Node.js**: `>= 22.0.0` (required for built-in `node:sqlite` `DatabaseSync` and ESM server execution).
-- **Media & OCR Binaries** (required for video processing and policy frame inspection):
-  - `ffmpeg` and `ffprobe`
-  - `tesseract` with `eng` and `tha` language data
-  - Optional: local `whisper` binary and GGML model (`WHISPER_PATH`, `WHISPER_MODEL_PATH`, plus human speech verification fixture/manifest; see `docs/WHISPER_REAL_VERIFICATION_RUNBOOK.md`).
+> **Deployment Boundary Notice:** This guide documents how to build, configure, operate, back up, and verify VideoRisk v2.0 on a single Node 22 host or Docker container. Executing builds, automated tests, or local startup checks in a development/build environment does NOT claim or verify deployment to an external cloud hosting platform unless explicitly provisioned and tested there.
 
 ---
 
-## 2. Production Build & Startup (No `tsx` Required in Runtime)
+## 1. Architecture Overview & Runtime Requirements
 
-Build both the frontend Vite assets (`dist/`) and the Node 22 backend ESM bundle (`dist-server/server.mjs`):
+VideoRisk v2.0 is a full-stack TypeScript application bundling a React/Vite frontend (`dist/`) and an Express + SQLite ESM backend (`dist-server/server.mjs`):
 
+- **Node.js**: `>= 22.0.0` (required for built-in `node:sqlite` `DatabaseSync` and native ESM runtime).
+- **Required Native Media & OCR Binaries**:
+  - `ffmpeg` and `ffprobe` (frame extraction, audio WAV resampling, metadata probing, proxy transcoding)
+  - `tesseract` with `eng` and `tha` language packs (`tesseract --list-langs` must include both `eng` and `tha`)
+  - Fontconfig + DejaVu (`fonts-dejavu-core`) + Thai fonts (`fonts-thai-tlwg`)
+- **Optional Local Whisper STT**:
+  - `whisper` / `whisper-cli` binary + GGML model (`WHISPER_PATH`, `WHISPER_MODEL_PATH`, optional `WHISPER_REQUIRE_MODEL_SHA256`, `WHISPER_STRICT_PROVENANCE`, `WHISPER_TRUSTED_PUBLIC_KEYS`). See `docs/WHISPER_REAL_VERIFICATION_RUNBOOK.md`.
+- **Deterministic Local Analysis Engine**:
+  - Policy, channel, and context intelligence (`policyIntelligence.ts`, `channelIntelligence.ts`, `contextAnalyzer.ts`) and media processors (`mediaInspector.ts`, `audioProcessor.ts`, `videoProcessor.ts`, `thumbnailInspector.ts`) run deterministically locally without external LLM API calls.
+
+---
+
+## 2. Docker Build & Container Startup
+
+The repository provides a hardened multi-stage `Dockerfile` and `.dockerignore`:
+- **Builder stage (`node:22-bookworm-slim`)**: Installs dependencies with `npm ci` and runs `npm run build` (`dist/` + `dist-server/server.mjs`).
+- **Runner stage (`node:22-bookworm-slim`)**: Installs `ffmpeg`, `tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-tha`, `fontconfig`, `fonts-dejavu-core`, `fonts-thai-tlwg`, and `ca-certificates`; installs runtime-only dependencies via `npm ci --omit=dev`; runs as non-root `node` user (`USER node`) on `PORT=3000`.
+- **`.dockerignore` safety**: Excludes `.env*`, `data/`, `uploads/`, `node_modules/`, `dist/`, `dist-server/`, `.git/`, `.github/`, and temporary backups from the Docker build context.
+
+### Build & Run Commands
 ```bash
-npm ci
-npm run build
+# Build container image
+docker build -t videorisk:2.0 .
+
+# Run container with durable persistent volumes mounted to /app/data and /app/uploads
+docker run -d \
+  --name videorisk-staging \
+  --restart unless-stopped \
+  -p 3000:3000 \
+  --env-file /etc/videorisk/staging.env \
+  -v /var/lib/videorisk-staging/data:/app/data \
+  -v /var/lib/videorisk-staging/uploads:/app/uploads \
+  videorisk:2.0
 ```
 
-For a runtime-only server image / host installation:
+> **Volume Permissions:** Container execution runs as non-root UID/GID for `node` (typically `1000:1000` in `node:22-bookworm-slim`). Ensure host directories `/var/lib/videorisk-*/data` and `/var/lib/videorisk-*/uploads` are writable by UID `1000` prior to container startup.
+
+---
+
+## 3. Direct Node.js Production Build & Startup (No `tsx` in Runtime)
 
 ```bash
+# Build frontend (dist/) + Node 22 server ESM bundle (dist-server/server.mjs)
+npm ci
+npm run build
+
+# Runtime-only host installation
 npm ci --omit=dev
 npm start   # runs: node dist-server/server.mjs
 ```
 
-Notes:
-- `npm run dev` remains `tsx server.ts` for local development with Vite HMR/middleware.
-- `dist-server/server.mjs` marks Node packages external (`--packages=external`) and NEVER imports `vite` or `tsx` when `NODE_ENV=production` or `DEPLOYMENT_ENV=staging`.
-- Health probes:
-  - Liveness: `GET /api/health/liveness`
-  - Readiness: `GET /api/health/readiness`
+- `npm run dev` remains `tsx server.ts` for local development with Vite middleware.
+- `dist-server/server.mjs` externalizes Node dependencies (`--packages=external`) and never loads `vite` or `tsx` when `NODE_ENV=production` or `DEPLOYMENT_ENV=staging`.
 
 ---
 
-## 3. Environment Tiers (`DEPLOYMENT_ENV`)
+## 4. Environment Tiers & Separate Configuration Checklists
 
-| Tier | `DEPLOYMENT_ENV` | `NODE_ENV` | Stripe Keys Allowed | Demo Seeding / Dev Reset Token / Simulation |
-| :--- | :--- | :--- | :--- | :--- |
-| Development | `development` | `development` | `sk_test_...` or unset | Allowed locally |
-| Automated Test | `test` | `test` | `sk_test_...` or unset | Allowed in tests |
-| Staging | `staging` | `production` | `sk_test_...` / `rk_test_...` only (`sk_live_` rejected) | Strictly disabled; HTTPS `APP_BASE_URL` required |
-| Production | `production` | `production` | `sk_live_...` / `rk_live_...` only (`sk_test_` rejected) | Strictly disabled; HTTPS `APP_BASE_URL` & price IDs required |
+VideoRisk separates runtime build hardening (`NODE_ENV`) from deployment tier and billing mode via `DEPLOYMENT_ENV` and `PAYMENT_MODE`:
 
-Validate configuration before starting:
+| Tier | `DEPLOYMENT_ENV` | `NODE_ENV` | `PAYMENT_MODE` | Stripe Keys Allowed | Dev / Simulation / Demo Features |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Development | `development` | `development` | `test` / `simulation` | `sk_test_...` or unset (`sk_live_` rejected) | Allowed locally |
+| Automated Test | `test` | `test` | `test` / `simulation` | `sk_test_...` or unset (`sk_live_` rejected) | Allowed in test suite |
+| Staging | `staging` | `production` | `test` | `sk_test_...` / `rk_test_...` (`sk_live_` & `simulation` rejected) | Strictly disabled; HTTPS `APP_BASE_URL` & `MEDIA_TOKEN_SECRET` required |
+| Production | `production` | `production` | `live` | `sk_live_...` / `rk_live_...` (`sk_test_` & `simulation` rejected) | Strictly disabled; HTTPS `APP_BASE_URL`, `MEDIA_TOKEN_SECRET` & price IDs required |
 
+### A. Development Environment Checklist
+- [ ] `NODE_ENV=development` and `DEPLOYMENT_ENV=development` (or unset locally).
+- [ ] `MEDIA_TOKEN_SECRET` set (local fallback secret allowed only outside staging/production).
+- [ ] `FFMPEG_PATH` / `FFPROBE_PATH` / `TESSERACT_PATH` discoverable via `PATH` or explicit env vars.
+- [ ] Optional test keys (`STRIPE_SECRET_KEY=sk_test_...`, `STRIPE_WEBHOOK_SECRET=whsec_...`) — never place `sk_live_` in `.env`.
+
+### B. Staging Environment Checklist (`DEPLOYMENT_ENV=staging`)
+- [ ] `NODE_ENV=production` and `DEPLOYMENT_ENV=staging`.
+- [ ] `APP_BASE_URL=https://staging.<your-domain>` (non-localhost HTTPS URL; `ALLOWED_ORIGINS` optional comma-separated HTTPS list).
+- [ ] `TRUST_PROXY=1` (or explicit reverse-proxy hop/CIDR when behind Nginx / ALB / Cloud Run / Cloudflare).
+- [ ] `MEDIA_TOKEN_SECRET` = strong random secret (`>= 32` characters, distinct from Production).
+- [ ] `PAYMENT_PROVIDER=stripe` and `PAYMENT_MODE=test` (`ALLOW_SIMULATION_WEBHOOK` unset or `false`).
+- [ ] `STRIPE_SECRET_KEY=sk_test_...` (or `rk_test_...`) and Staging `STRIPE_WEBHOOK_SECRET=whsec_...`.
+- [ ] Staging Test Mode `STRIPE_PRICE_CREATOR`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_AGENCY`, `STRIPE_PRICE_AUDIT_ONCE`.
+- [ ] Staging SMTP configured (`SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` / `EMAIL_FROM`) for password reset verification.
+- [ ] `DATABASE_PATH=/app/data/videorisk.db` on dedicated Staging persistent volume + `uploads/` mount (`MEDIA_RETENTION_HOURS=168`, `TEMP_ARTIFACT_RETENTION_HOURS=24`, `RETENTION_CLEANUP_ENABLED=true` after sign-off).
+- [ ] Run fail-closed preflight validator: `npm run validate:env -- --mode=staging`.
+
+### C. Production Environment Checklist (`DEPLOYMENT_ENV=production`)
+- [ ] Distinct isolated domain `APP_BASE_URL=https://<your-production-domain>` and HTTPS reverse proxy with `TRUST_PROXY` configured.
+- [ ] `NODE_ENV=production`, `DEPLOYMENT_ENV=production`, `PAYMENT_PROVIDER=stripe`, `PAYMENT_MODE=live`.
+- [ ] Distinct `MEDIA_TOKEN_SECRET` (`>= 32` chars, never shared with Staging).
+- [ ] Live Stripe credentials (`STRIPE_SECRET_KEY=sk_live_...`, Production `STRIPE_WEBHOOK_SECRET=whsec_...`) and all 4 Live `STRIPE_PRICE_*` env vars configured (never activate prior to passing Production Release Gates).
+- [ ] Production SMTP credentials verified end-to-end (`POST /api/auth/forgot-password` real delivery).
+- [ ] Dedicated persistent Production volume for `/app/data` and `/app/uploads` + automated off-host encrypted backups configured.
+- [ ] Run fail-closed preflight validator: `npm run validate:env -- --mode=production`.
+
+---
+
+## 5. Persistent Storage, SQLite WAL & Single-Writer Constraints
+
+VideoRisk uses local **SQLite with WAL mode** (`DATABASE_PATH`, default `data/videorisk.db`) alongside filesystem media storage (`uploads/`, including extracted frames and proxies):
+
+1. **Durable POSIX Storage Required**: Mount persistent block storage to `/app/data` (or `dirname(DATABASE_PATH)`) and `/app/uploads`. Ephemeral container filesystems lose user accounts, credits, billing history, scan reports, and media files on redeploy/restart.
+2. **WAL Sidecar Integrity**: Keep `.db`, `.db-wal`, and `.db-shm` together on the same local POSIX filesystem (do not run SQLite WAL over NFS/SMB network mounts).
+3. **Single-Writer Instance Architecture**: Deploy strictly as **1 replica / 1 writer instance** (`replicas: 1`). Scaling horizontally across multiple concurrent writers on local SQLite + local `uploads/` causes SQLite lock contention and split media storage. Horizontal multi-instance scaling would require migrating to an external client-server database and shared object storage.
+4. **Graceful Shutdown**: `server.ts` handles `SIGTERM` and `SIGINT` to stop retention timers and close the HTTP server cleanly. Set orchestrator termination grace period `>= 15s`.
+
+---
+
+## 6. Backup & Restore Runbook
+
+### A. Online SQLite Backup (`createBackup` / `VACUUM INTO`)
+VideoRisk provides transactional online SQLite backups via `SqliteStorageRepository.createBackup(backupFilePath)` (using SQLite `VACUUM INTO` inside `writeLock`, setting mode `0o600`, and validating `PRAGMA integrity_check` read-only on the generated snapshot) as well as inventory/rotation planning in `backupManagerService.ts`.
+
+For host/operator scheduled backups of **both database state and uploaded media**:
 ```bash
-npm run validate:env -- --mode=staging     # staging check
-npm run validate:env -- --mode=production  # live production check
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+BACKUP_DIR="/var/backups/videorisk/${TS}"
+mkdir -p "${BACKUP_DIR}"
+chmod 700 "${BACKUP_DIR}"
+
+# 1. Consistent online SQLite snapshot (checkpoints/serializes cleanly without copying raw live WAL)
+sqlite3 /var/lib/videorisk/data/videorisk.db ".backup '${BACKUP_DIR}/videorisk.db'"
+chmod 600 "${BACKUP_DIR}/videorisk.db"
+
+# 2. Verify snapshot integrity immediately
+sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;"   # must output: ok
+sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;" # must output nothing
+
+# 3. Synchronize uploaded media & thumbnails (point-in-time archive paired with DB snapshot)
+tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk uploads
+sha256sum "${BACKUP_DIR}/videorisk.db" "${BACKUP_DIR}/uploads.tar.gz" > "${BACKUP_DIR}/SHA256SUMS"
 ```
 
-Required core startup & billing variables in **Staging** & **Production**:
-- `APP_BASE_URL` (valid non-localhost `https://...` origin)
-- `MEDIA_TOKEN_SECRET` (cryptographic secret `>= 32` characters, non-placeholder)
-- `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` (`STRIPE_PRICE_*` required in Production; strongly recommended in Staging for `customer.subscription.*` webhooks)
-
-Optional / feature-scoped configuration in **Staging** & **Production**:
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` / `EMAIL_FROM` (**NOT required for server startup**, but **required before enabling real Password Reset email delivery** because `devResetToken` is suppressed in Staging & Production; live SMTP email delivery must be verified prior to enabling Password Reset or Production launch)
-- `TRUST_PROXY` (`1` or explicit proxy/CIDR when deployed behind Nginx / ALB / Cloud Run)
-- `WHISPER_PATH`, `WHISPER_MODEL_PATH`, `WHISPER_REQUIRE_MODEL_SHA256`, `WHISPER_COMPAT_AUDIO_PATH`, `WHISPER_SPEECH_MANIFEST_PATH`, `WHISPER_STRICT_PROVENANCE`, `WHISPER_TRUSTED_PUBLIC_KEYS` (optional local Whisper STT; omitted leaves acoustic analysis active)
-
----
-
-## 4. Storage, Persistence, Backups, and Single-Instance Constraints
-
-VideoRisk uses local **SQLite with WAL mode** (`DATABASE_PATH`, default `data/videorisk.db`) and local filesystem storage for uploaded media, extracted proxies, and thumbnails (`uploads/`).
-
-Operational constraints for real hosting:
-1. **Persistent Volume Required**: Mount durable block/disk storage to both the SQLite directory (`data/` or `dirname(DATABASE_PATH)`) and `uploads/`. Ephemeral container disks lose user accounts, credits, billing state, and scan media across restarts/redeploys.
-2. **WAL Sidecar Files**: Always keep `.db`, `.db-wal`, and `.db-shm` together on the same POSIX filesystem. Never copy `.db` raw while writes are occurring without a safe SQLite online backup (`sqlite3 data/videorisk.db ".backup '/backups/videorisk.db'"`), and checkpoint/quiesce during maintenance restores.
-3. **Single-Instance Architecture**: Because SQLite locking and local `uploads/` files are host-local, deploy as a **single writer instance** (1 replica). Multi-replica horizontal scaling would require migrating storage/queue state to an external client-server database and shared object storage.
-4. **Graceful Shutdown**: `server.ts` handles `SIGTERM` and `SIGINT` to close HTTP connections cleanly before exit. Configure orchestrator stop grace periods >= 10 seconds so in-flight requests drain cleanly.
+### B. Restore Procedure (Database + Uploads Synchronized Recovery)
+Always quiesce/stop the VideoRisk writer process before restoring files:
+1. Stop VideoRisk service (`docker stop videorisk-prod` or `systemctl stop videorisk`) so zero writes occur.
+2. Verify backup checksums (`sha256sum -c SHA256SUMS`) and snapshot integrity (`PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, required 16 core tables & migration version verified via `SqliteStorageRepository.restoreBackup` / `backupManagerService.verifyBackupRecovery`).
+3. Preserve a safety copy of the current state (including `.db-wal` and `.db-shm`) before replacing anything:
+   ```bash
+   SAFETY_DIR="/var/backups/videorisk/pre_restore_$(date -u +%Y%m%dT%H%M%SZ)"
+   mkdir -p "${SAFETY_DIR}"
+   cp -a /var/lib/videorisk/data/videorisk.db* "${SAFETY_DIR}/" || true
+   ```
+4. Atomically restore the verified SQLite snapshot to `/var/lib/videorisk/data/videorisk.db` and remove any stale `-wal`/`-shm` sidecars belonging only to the replaced database file (so SQLite does not replay old WAL pages onto the restored snapshot).
+5. Extract matching `${BACKUP_DIR}/uploads.tar.gz` into `/var/lib/videorisk/` while ensuring UID/GID permissions match runtime (`chown -R 1000:1000`).
+6. Start VideoRisk in maintenance/staging verification or single-writer mode and check `GET /api/health/readiness` (`checks.database.ok === true`, `checks.storage.ok === true`).
+7. **Failed-Restore Safety**: If verification fails at startup, stop immediately and restore `${SAFETY_DIR}/videorisk.db*` — never leave half-restored DB and unmatched `uploads/` active together.
 
 ---
 
-## 5. Analysis Engine Boundaries, Backups & External Integration Checklists
+## 7. Retention, Deletion & Immutable Records Summary
 
-- **Deterministic Local Analysis Pipeline (No External LLM API)**: VideoRisk's policy, channel, and context intelligence modules (`policyIntelligence.ts`, `channelIntelligence.ts`, `contextAnalyzer.ts`) and media processors (`mediaInspector.ts`, `audioProcessor.ts`, `videoProcessor.ts`, `thumbnailInspector.ts`) execute deterministically using Node.js and local binaries (`ffmpeg`, `ffprobe`, `tesseract`, optional local `whisper`). No external Gemini or LLM API key is required or called at runtime.
-- **Database Backup & Restore Verification**:
-  - Consistent online backups use `VACUUM INTO` (`SqliteStorageRepository.createBackup`) or `sqlite3 data/videorisk.db ".backup '/backups/videorisk.db'"`.
-  - Restore verification must validate `PRAGMA integrity_check;` equals `'ok'` (`SqliteStorageRepository.restoreBackup`) and confirm row counts for `users`, `scans`, `reports`, `subscriptions`, `webhook_events`, and `credit_transactions`.
-- **SMTP Email Delivery Verification**:
-  - `POST /api/auth/forgot-password` dispatches reset emails via Nodemailer when `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` are configured. Automated tests verify this path with a mocked Nodemailer transport; live SMTP delivery must be verified manually against your target mail provider in staging before go-live.
-- **Stripe Billing Verification**:
-  - Follow `docs/STRIPE_TEST_MODE_RUNBOOK.md` in an authorized `DEPLOYMENT_ENV=staging` environment to verify real Stripe Test Mode Checkout, HMAC webhook signatures, subscription lifecycle updates, cancellations, payment failures, and partial/full refunds end-to-end.
+- **Opt-In Scheduled Media Retention (`RetentionService`)**: Controlled via `RETENTION_CLEANUP_ENABLED=true`, `MEDIA_RETENTION_HOURS` (default `168` = 7 days), `TEMP_ARTIFACT_RETENTION_HOURS` (default `24`), and `RETENTION_CLEANUP_INTERVAL_MS` (default `3600000`). Expired terminal scan raw media/proxies/thumbnails are purged while preserving reports, policy snapshots, fingerprints, structured evidence, detection history, channel intelligence, and billing records.
+- **Safety Guards**: Active `RUNNING` scans and shared media referenced by non-expired scans are skipped; queue lookup errors fail closed (`RETENTION_CLEANUP` aborted without deleting assets).
+- **Explicit Scan & Account Deletion**: `DELETE /api/scans/:id` (`409` on active `RUNNING` jobs, `403` on non-owners) purges scan media (when unshared) and cascades scan intelligence; `DELETE /api/auth/account` purges user uploads/scans/personal data atomically and anonymizes financial records into `billing_audit_archive`.
+- **Immutable Policy Registry**: `policy_versions` cannot be updated or deleted once recorded.
+- Full lifecycle matrix: `docs/MOAT_LIFECYCLE_AND_RETENTION.md`.
 
 ---
 
-## 6. Staging vs. Production Environment Isolation & Pre-Launch Gates
+## 8. Tenant Isolation Guarantees
 
-Never share secrets, webhook endpoints, Stripe accounts/keys, domains, or SQLite/upload storage paths between **Staging** and **Production**:
+- Protected endpoints require session authentication (`requireAuth`) and enforce authoritative ownership (`scan.userId === user.id`, returning `403` or `404` on mismatch) across `/api/scans*`, `/api/evidence`, `/api/detection-history`, `/api/uploads*`, `/api/media/token`, `/api/channel/*`, `/api/billing/*`, and `/api/scans/:id/feedback`.
+- Signed media tokens (`/api/media/token` -> `/uploads/...`) bind `userId`, `scanId`, asset path, and expiry with HMAC-SHA256 using `MEDIA_TOKEN_SECRET`.
+- Administrative metrics endpoints (`/api/operational/metrics`, `/api/analytics/*`) require explicit `ADMIN_USER_IDS` / `OWNER_USER_ID` authorization (`requireAdmin`).
 
-| Control | Staging (`DEPLOYMENT_ENV=staging`) | Production (`DEPLOYMENT_ENV=production`) |
-| :--- | :--- | :--- |
-| Domain & HTTPS | Dedicated staging domain (`https://staging.<domain>`) | Dedicated production domain (`https://<domain>`) |
-| Runtime & Payments | `NODE_ENV=production`, `PAYMENT_MODE=test` | `NODE_ENV=production`, `PAYMENT_MODE=live` |
-| Stripe Keys | `sk_test_...` / `rk_test_...` + Staging `whsec_...` | `sk_live_...` / `rk_live_...` + Production `whsec_...` |
-| Stripe Price IDs | Test-mode `price_...` IDs for all 4 paid plans | Live-mode `price_...` IDs (required; startup/validator fail closed if missing) |
-| Simulation Fallback | Disabled (`ALLOW_SIMULATION_WEBHOOK=false`, 403/400 fail-closed) | Disabled (`ALLOW_SIMULATION_WEBHOOK=false`, 403/400 fail-closed) |
-| `MEDIA_TOKEN_SECRET` | Dedicated Staging random secret (`>= 32` chars) | Distinct Production random secret (`>= 32` chars) |
-| Storage & Backups | Isolated Staging `DATABASE_PATH` & `uploads/` volume | Dedicated persistent Production `DATABASE_PATH` & `uploads/` volume + scheduled backups |
-| Logging & Redaction | `maskSecret()` / `sanitizeLogOutput()` redacts keys & tokens | Same redaction enforced; zero `.env` commits or secret echoes |
+---
 
-### Pre-Launch Gate Sequence
-1. Validate configuration with `npm run validate:env -- --mode=staging` (in Staging) or `npm run validate:env -- --mode=production` (in Production; optional `--live-check` only with `ALLOW_LIVE_STRIPE_CHECK=true`).
-2. Build and start the Node 22 ESM bundle (`npm run build && npm start`) and verify `GET /api/health/liveness` (`200`) and `GET /api/health/readiness` (`checks.database`, `checks.storage`, `checks.mediaSecurity`, `checks.billing`, `checks.whisperStt`).
-3. Verify host Whisper provisioning (if enabled) with `npm run verify:whisper:prod -- --mode=production`.
-4. Complete Category 2 Stripe Test Mode Checkout-to-Webhook verification in Staging per `docs/STRIPE_TEST_MODE_RUNBOOK.md` before activating any Live Stripe credentials in Production.
+## 9. Health Checks & Monitoring
 
+- **Liveness**: `GET /api/health/liveness` (HTTP `200` with `{ status: 'alive' }`, zero external I/O; used by Docker `HEALTHCHECK`).
+- **Readiness**: `GET /api/health/readiness` (HTTP `200` when ready, `503` when degraded; inspects `checks.database`, `checks.storage`, `checks.mediaSecurity`, `checks.billing`, `checks.whisperStt`, including disk capacity check).
+
+---
+
+## 10. External Integrations: Stripe Test Mode & SMTP Email Verification
+
+### A. Stripe Test Mode Checklist (`docs/STRIPE_TEST_MODE_RUNBOOK.md`)
+1. Confirm `DEPLOYMENT_ENV=staging` and `npm run validate:env -- --mode=staging` exits `0`.
+2. Run preflight CLI: `npm run verify:stripe:e2e -- --preflight-only --json`.
+3. Configure Stripe Webhook endpoint (`https://staging.<domain>/api/billing/webhook`) or `stripe listen --forward-to ...` subscribing to `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, and `charge.refunded`.
+4. Complete real Category 2 Checkout in Staging for subscription (`creator`/`pro`/`agency`) and one-time (`audit_once`), verifying signature validation, duplicate webhook idempotency (`webhook_events`), subscription status transitions, portal redirects, payment failures, and partial/full refund credit reconciliation.
+
+### B. SMTP Email Delivery Checklist (`POST /api/auth/forgot-password`)
+- `emailService.ts` uses Nodemailer (`10s` connection / `15s` greeting / `15s` socket timeouts), validates `SMTP_FROM`/`EMAIL_FROM` against CRLF injection, enforces HTTPS reset links (`resolvePasswordResetAppBaseUrl`) in staging/production, and redacts credentials/tokens in logs.
+- Before Staging sign-off / Production go-live:
+  1. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE` (`true` for port `465`, `false` + STARTTLS for `587`), `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` / `EMAIL_FROM`.
+  2. Verify DNS SPF / DKIM / DMARC records for the sending domain.
+  3. Trigger `POST /api/auth/forgot-password` from Staging for a real test mailbox, verify email delivery (inbox arrival, non-broken `https://.../resetToken=...` link, `devResetToken` omitted from JSON response), and complete `POST /api/auth/reset-password` end-to-end.
+
+---
+
+## 11. Rollback & Incident Recovery Procedures
+
+1. **Application Code Rollback**:
+   - Redeploy the previous known-good container tag (`docker pull/run videorisk:<previous-tag>`) or build commit; verify `GET /api/health/readiness` returns `200`.
+   - Note schema migrations are forward-only; if a release ran a destructive schema change (none planned), execute a paired DB + `uploads/` restore from pre-deploy backup (Section 6B).
+2. **Billing / Webhook Incident Recovery**:
+   - Stripe webhook processing is idempotent on `webhook_events.event_id`. If webhook delivery failed during downtime, replay missed events from the Stripe Dashboard (Events -> Resend webhook) after service recovery.
+   - To halt paid checkouts temporarily without taking down scan history, revoke/rotate or remove `STRIPE_SECRET_KEY` and restart; billing routes fail closed cleanly while preserving read access to existing reports.
+
+---
+
+## 12. Production Release Gates (Mandatory Before Commercial Launch)
+
+Do NOT mark VideoRisk v2.0 Production-Ready or activate `sk_live_` keys until ALL gates pass:
+1. **CI & Build Gates**: Clean `npm ci`, `npm run lint`, `npm run build`, Docker image build + container runtime verification, and full test suite pass on target release SHA.
+2. **Staging Verification Gates**: Real Staging deployment passing `/api/health/readiness`, real Category 2 Stripe Test Mode Checkout + Webhook + Refund verification (`REAL STRIPE DELIVERY VERIFIED`), real Staging SMTP Password Reset email delivery & reset flow, and real Staging Backup + Restore drill.
+3. **Legal & Owner Sign-Off Gates**: Legal/operator placeholders resolved in `TermsOfServiceView.tsx` and `PrivacyPolicyView.tsx` (Effective Date, Operator Legal Entity Name, Registered Business Address, Governing Jurisdiction, Legal/Privacy Contact Emails) and retention windows (`MEDIA_RETENTION_HOURS=168`, `TEMP_ARTIFACT_RETENTION_HOURS=24`, `RETENTION_CLEANUP_ENABLED`) approved.
+4. **Production Cutover Gate**: `npm run validate:env -- --mode=production` exits `0` with isolated Production domain, secrets, live Stripe credentials, verified SMTP, and automated off-host backups enabled.
