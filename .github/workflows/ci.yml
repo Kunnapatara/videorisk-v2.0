@@ -78,6 +78,9 @@ jobs:
       - name: Run isolated offline backup bundle integration suite (SQLite + uploads archive + parity)
         run: npm run test:backup:bundle
 
+      - name: Run Staging deployment preflight & safety gate suite (offline mode, zero secrets)
+        run: npm run test:preflight && npm run preflight:staging -- --mode=offline
+
       - name: Run checkout origin security and Stripe refund lifecycle suite (test HMAC signatures, mocked SDK)
         run: npm run test:billing
 

@@ -1,7 +1,7 @@
 # VideoRisk v2.0 — Staging Deployment Runbook
 
-> **Baseline Reference:** Prepared from repository `Kunnapatara/videorisk-v2.0` (`main` @ `50c0510d27675b97e7b0d1c5780ab5fabbb3ae78`, GitHub Actions Run #7 — ID `47523634094` — SUCCESS).
-> **Deployment Boundary Notice:** Preparing this runbook, `.env.example`, and local builds does NOT deploy VideoRisk to Staging. Never report Staging as deployed or verified until the application is actually running on the target Staging host and passes every smoke test below.
+> **Baseline Reference:** Prepared from repository `Kunnapatara/videorisk-v2.0` (`main` @ `bdb079bf13d8058d2a62c18844f1a48b4c99e3cd`, GitHub Actions Run #9 — ID `47530832253` — SUCCESS).
+> **Deployment Boundary Notice:** Preparing this runbook, `.env.example`, offline preflight checks, and local builds does NOT deploy VideoRisk to Staging or verify Cloud Host readiness. Never report Staging as deployed or verified until the application is actually running on the target Staging host and passes every smoke test below.
 > **Related Staging Plans:** `docs/STAGING_READINESS_CHECKLIST.md`, `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`, `docs/BACKUP_RESTORE_TEST_PLAN.md`.
 
 ---
@@ -145,6 +145,7 @@ The `Dockerfile` `runner` stage installs production-only dependencies (`npm ci -
 | Command / Tool | Supported Execution Environment | Runtime Container (`docker exec`)? | Requirements & Operational Notes |
 | :--- | :--- | :--- | :--- |
 | `npm run validate:env -- --mode=staging` | **Build/Dev Workspace**, **CI Environment**, or **Host Repository Checkout** (with full `npm ci`) | **NO** (`tsx` and `scripts/validate-env.ts` are absent in `runner`) | Requires `tsx` (`devDependencies`), `scripts/`, `src/`, and Staging env vars sourced in the workspace/CI shell (do not copy real secrets into Git). |
+| `npm run preflight:staging -- --mode=offline` / `--mode=staging-env` | **Build/Dev Workspace**, **CI Environment**, or **Host Repository Checkout** | **NO** (`tsx` and `scripts/staging-preflight.ts` are absent in `runner`) | Runs non-destructive environment/placeholder/storage/Docker/security/backup preflight checks. `--mode=offline` runs without secrets; `--mode=staging-env` requires sourced Staging ENV without printing secrets. |
 | `npm run verify:stripe:e2e -- --preflight-only` | **Build/Dev Workspace**, **CI Environment**, or **Host Repository Checkout** (with full `npm ci`) | **NO** (`tsx` and `scripts/` are absent in `runner`) | Safety Guard 3 in `scripts/verify-stripe-test-mode-e2e.ts` rejects any `DATABASE_PATH` matching `videorisk.db`. If `staging.env` exports `DATABASE_PATH=/app/data/videorisk.db`, run with `env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only` so it uses an isolated `os.tmpdir()` DB. |
 | `npm run lint`, `npm test`, `npm run build` | **Build/Dev Workspace** or **CI Environment** | **NO** | Requires `devDependencies` (`tsc`, `tsx`, `vite`, `esbuild`). |
 | `docker build -t videorisk:staging-<sha> .` | **Docker Build Environment** (Build/Dev Workspace or CI Runner) | **NO** | Executes `npm ci` + `npm run build` inside `builder` stage, then emits slim `runner` image. |
@@ -183,11 +184,12 @@ Follow this 11-step sequence strictly in order before declaring Staging verified
    # Load staging env vars into a temporary subshell on the workspace/host
    set -a && source /etc/videorisk/staging.env && set +a
    npm run validate:env -- --mode=staging
+   npm run preflight:staging -- --mode=staging-env
 
    # Unset DATABASE_PATH=/app/data/videorisk.db so preflight uses an isolated os.tmpdir() SQLite DB
    env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only --json
    ```
-   Confirm exit code `0` with zero `ERROR` issues.
+   Confirm exit code `0` with zero `ERROR`/`FAIL` issues.
 3. **Prepare Durable Storage Mounts** (on **Cloud Host**):
    Verify `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` sit on durable POSIX disk storage owned by `1000:1000`.
 4. **Build (or Pull CI-Verified) Container Image** (on **Docker Build Environment**):

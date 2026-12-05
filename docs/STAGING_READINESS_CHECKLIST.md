@@ -2,7 +2,7 @@
 
 > **Offline Preparation Boundary:** This checklist separates **offline codebase/documentation verification** (which can be completed in a build/CI workspace) from **Cloud Provider, real ENV/secrets, Stripe Test Mode, and SMTP verification** (which remain **`NOT VERIFIED`** until executed against provisioned Staging infrastructure).
 >
-> **Reference Baseline:** `Kunnapatara/videorisk-v2.0` (`main` @ `50c0510d27675b97e7b0d1c5780ab5fabbb3ae78`, GitHub Actions Run #7 — ID `47523634094` — SUCCESS).
+> **Reference Baseline:** `Kunnapatara/videorisk-v2.0` (`main` @ `bdb079bf13d8058d2a62c18844f1a48b4c99e3cd`, GitHub Actions Run #9 — ID `47530832253` — SUCCESS).
 > **Companion Documents:** `docs/STAGING_DEPLOYMENT_RUNBOOK.md`, `docs/DEPLOYMENT_AND_HOSTING.md`, `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`, `docs/BACKUP_RESTORE_TEST_PLAN.md`.
 
 ---
@@ -14,7 +14,12 @@
 - [ ] **Environment Template Reviewed**: `.env.example` documents all required Staging variables (`NODE_ENV`, `DEPLOYMENT_ENV`, `PORT`, `APP_BASE_URL`, `MEDIA_TOKEN_SECRET`, `PAYMENT_PROVIDER`, `PAYMENT_MODE`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_*`, `DATABASE_PATH`, `TRUST_PROXY`, `SMTP_*`, `OWNER_USER_ID`, `ADMIN_USER_IDS`, `RETENTION_*`) without containing real secrets.
 - [ ] **Stripe Harness Preflight**: `env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only --json` exits `0` (`PASS`) in Build/Dev Workspace or CI (never claim real Stripe Checkout or webhook delivery from preflight).
 - [ ] **Container Build Spec Reviewed**: `Dockerfile` (`node:22-bookworm-slim`, `USER node` UID `1000`, `ffmpeg`, `ffprobe`, `tesseract-ocr` `eng`/`tha`, `PORT=3000`) and `.dockerignore` verified against `docs/STAGING_DEPLOYMENT_RUNBOOK.md`.
-- [ ] **Command Environment Separation Documented**: Operators understand `npm run validate:env -- --mode=staging`, `npm run verify:stripe:e2e -- --preflight-only`, `sqlite3`, `jq`, and `stripe` CLI execute in the Build/Dev Workspace, CI, or Cloud Host—NOT inside the slim `runner` container.
+- [ ] **Staging Deployment Preflight & Safety Gate (`[OFFLINE-READY]`)**: `npm run test:preflight` and `npm run preflight:staging -- --mode=offline` pass cleanly (`VERIFIED` offline: env/tier separation, `.env.example`, disposable temp storage R/W probe, Dockerfile non-root & readiness checks, TLS/proxy consistency, and Backup Bundle plan alignment). Does **not** deploy or verify real Cloud Host resources.
+- [ ] **Command Environment Separation Documented**: Operators understand `npm run validate:env -- --mode=staging`, `npm run preflight:staging -- --mode=staging-env`, `npm run verify:stripe:e2e -- --preflight-only`, `sqlite3`, `jq`, and `stripe` CLI execute in the Build/Dev Workspace, CI, or Cloud Host—NOT inside the slim `runner` container.
+
+> **Explicit Verification Classification (`OFFLINE` vs `CLOUD HOST`):**
+> - **VERIFIED (Offline / CI Only):** Offline environment configuration & tier-separation checks, disposable temp storage path/permission checks, `Dockerfile` non-root/health/readiness checks, automated preflight tests (`tests/staging_preflight_verification.test.ts`), and isolated SQLite + `uploads/` backup bundle tests (`tests/backup_bundle_integration.test.ts`).
+> - **NOT VERIFIED (Requires Real Cloud Staging Host & Credentials):** Real Cloud Host provisioning, real persistent POSIX volume ownership (`1000:1000`) & permissions, real TLS certificate & reverse-proxy operation, real Stripe Test Mode checkout/webhooks, real SMTP email delivery, real authenticated `/api/media/token` playback after deployment, and live Cloud backup & restore drills (`BR-01`–`BR-06`).
 
 ### B. Cloud Provider, Network & Storage Prerequisites (`[REQUIRES CLOUD PROVIDER]`)
 - [ ] **Step 1 — Cloud Provider Selected**: Single-replica container host selected (must support durable POSIX block volumes and `>= 15s` `SIGTERM` stop grace period; multi-replica horizontal overlap is unsupported). — **Status:** `NOT VERIFIED`
