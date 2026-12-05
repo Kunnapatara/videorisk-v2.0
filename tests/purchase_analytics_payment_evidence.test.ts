@@ -775,6 +775,92 @@ export async function runPurchaseAnalyticsPaymentEvidenceTests(): Promise<void> 
     assert.strictEqual((await getPurchases(refUser.id)).total, 1, 'Refunds never emit extra purchase_completed events');
     console.log('  ✅ PASS: Partial & full refund credit clawback preserved without spurious purchase analytics');
 
+    // -------------------------------------------------------------------------
+    // 6. Same-Millisecond Purchase Ordering Determinism (CI Race Regression)
+    // -------------------------------------------------------------------------
+    console.log('\n[6. Same-Millisecond Purchase Ordering Determinism]');
+    const RealDate = Date;
+    const fixedMs = RealDate.now();
+    const FakeDate = class extends RealDate {
+      constructor(...args: any[]) {
+        if (args.length === 0) {
+          super(fixedMs);
+        } else {
+          super(...(args as [any]));
+        }
+      }
+      static now() {
+        return fixedMs;
+      }
+    } as any;
+
+    for (let trial = 0; trial < 10; trial++) {
+      const sameMsUser = await repo.users.createUser(`samems_${trial}@videorisk.test`, 'hash', 'salt', 10, 'free');
+      const sameMsSubId = `sub_samems_${trial}`;
+      const sameMsCusId = `cus_samems_${trial}`;
+
+      globalThis.Date = FakeDate;
+      try {
+        await sendWebhook({
+          id: `evt_samems_cs_${trial}`,
+          created: nowSec + 400,
+          type: 'checkout.session.completed',
+          data: {
+            object: {
+              id: `cs_samems_${trial}`,
+              client_reference_id: sameMsUser.id,
+              customer: sameMsCusId,
+              subscription: sameMsSubId,
+              payment_intent: `pi_samems_cs_${trial}`,
+              payment_status: 'paid',
+              status: 'complete',
+              amount_total: 2900,
+              currency: 'usd',
+              metadata: { userId: sameMsUser.id, planId: 'pro' },
+            },
+          },
+        });
+        await sendWebhook({
+          id: `evt_samems_inv_${trial}`,
+          created: nowSec + 410,
+          type: 'invoice.paid',
+          data: {
+            object: {
+              id: `in_samems_inv_${trial}`,
+              customer: sameMsCusId,
+              subscription: sameMsSubId,
+              payment_intent: `pi_samems_inv_${trial}`,
+              charge: `ch_samems_inv_${trial}`,
+              billing_reason: 'subscription_update',
+              paid: true,
+              status: 'paid',
+              amount_paid: 7000,
+              currency: 'usd',
+              lines: { data: [{ price: { id: 'price_agency' }, amount: 7000 }] },
+            },
+          },
+        });
+      } finally {
+        globalThis.Date = RealDate;
+      }
+
+      const ascPurchases = await getPurchases(sameMsUser.id);
+      assert.strictEqual(ascPurchases.total, 2);
+      assert.strictEqual(ascPurchases.events[0].properties.purchaseType, 'subscription_purchase');
+      assert.strictEqual(ascPurchases.events[1].properties.purchaseType, 'plan_upgrade');
+      assert.strictEqual(ascPurchases.events[1].properties.previousPlanId, 'pro');
+      assert.strictEqual(ascPurchases.events[1].properties.planId, 'agency');
+
+      const descPurchases = await analyticsService.queryEvents(
+        { userId: sameMsUser.id, eventName: 'purchase_completed', order: 'desc' },
+        repo
+      );
+      assert.strictEqual(descPurchases.total, 2);
+      assert.strictEqual(descPurchases.events[0].properties.purchaseType, 'plan_upgrade');
+      assert.strictEqual(descPurchases.events[1].properties.purchaseType, 'subscription_purchase');
+    }
+    console.log('  ✅ PASS: Same-millisecond checkout + upgrade analytics ordering is 100% deterministic');
+
     console.log('\n======================================================');
     console.log('✅ ALL PURCHASE ANALYTICS PAYMENT EVIDENCE TESTS PASSED');
     console.log('======================================================');

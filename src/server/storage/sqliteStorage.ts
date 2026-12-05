@@ -4362,7 +4362,7 @@ export class SqliteStorageRepository implements IStorageRepository {
           SELECT id, event_name, user_id, anonymous_id, event_version, occurred_at, properties, idempotency_key, created_at
           FROM analytics_events
           ${whereClause}
-          ORDER BY occurred_at ${orderDir}, created_at ${orderDir}, id ${orderDir}
+          ORDER BY occurred_at ${orderDir}, created_at ${orderDir}, rowid ${orderDir}, id ${orderDir}
           LIMIT ? OFFSET ?
         `)
         .all(...params, limit, offset) as Array<{

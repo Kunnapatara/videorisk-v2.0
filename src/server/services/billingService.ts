@@ -2095,8 +2095,9 @@ export class BillingService {
 
     const records = Object.values(state.stripePayments || {}) as StripePaymentRecord[];
     const matching = records
+      .map((r, idx) => ({ r, idx }))
       .filter(
-        (r) =>
+        ({ r }) =>
           r &&
           r.subscriptionId === subscriptionId &&
           (!excludeInvoiceId || r.invoiceId !== excludeInvoiceId) &&
@@ -2104,9 +2105,9 @@ export class BillingService {
           r.planId &&
           RECURRING_SUBSCRIPTION_PLANS.includes(r.planId as any)
       )
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      .sort((a, b) => (b.r.createdAt || '').localeCompare(a.r.createdAt || '') || (b.idx - a.idx));
 
-    return (matching[0]?.planId as AllowedPaidPlan) || null;
+    return (matching[0]?.r.planId as AllowedPaidPlan) || null;
   }
 
   /**

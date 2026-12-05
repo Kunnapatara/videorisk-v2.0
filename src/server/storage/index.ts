@@ -2505,31 +2505,37 @@ export class InMemoryStorageRepository implements IStorageRepository {
       const offset = Math.max(0, Math.trunc(options.offset ?? 0));
       const order = options.order === 'asc' ? 'asc' : 'desc';
 
-      const filtered = this.state.analyticsEvents.filter(e => {
-        if (options.eventName && e.eventName !== options.eventName) return false;
-        if (options.userId && e.userId !== options.userId) return false;
-        if (options.anonymousId && e.anonymousId !== options.anonymousId) return false;
-        if (options.startDate && e.occurredAt < options.startDate) return false;
-        if (options.endDate && e.occurredAt > options.endDate) return false;
-        return true;
-      });
+      const indexed = this.state.analyticsEvents
+        .map((event, index) => ({ event, index }))
+        .filter(({ event: e }) => {
+          if (options.eventName && e.eventName !== options.eventName) return false;
+          if (options.userId && e.userId !== options.userId) return false;
+          if (options.anonymousId && e.anonymousId !== options.anonymousId) return false;
+          if (options.startDate && e.occurredAt < options.startDate) return false;
+          if (options.endDate && e.occurredAt > options.endDate) return false;
+          return true;
+        });
 
-      filtered.sort((a, b) => {
-        const cmp = a.occurredAt.localeCompare(b.occurredAt) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+      indexed.sort((a, b) => {
+        const cmp =
+          a.event.occurredAt.localeCompare(b.event.occurredAt) ||
+          a.event.createdAt.localeCompare(b.event.createdAt) ||
+          (a.index - b.index) ||
+          a.event.id.localeCompare(b.event.id);
         return order === 'asc' ? cmp : -cmp;
       });
 
-      const page = filtered.slice(offset, offset + limit).map(e => ({
+      const page = indexed.slice(offset, offset + limit).map(({ event: e }) => ({
         ...e,
         properties: sanitizeAnalyticsProperties(e.properties, e.eventName),
       }));
 
       return {
         events: page,
-        total: filtered.length,
+        total: indexed.length,
         limit,
         offset,
-        hasMore: offset + page.length < filtered.length,
+        hasMore: offset + page.length < indexed.length,
       };
     },
 
