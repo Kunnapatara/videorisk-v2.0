@@ -20,6 +20,8 @@ enforceTestDatabaseIsolation();
 import {
   detectPlaceholderValue,
   runStagingPreflight,
+  runStagingPreflightCli,
+  type StagingPreflightResult,
 } from '../scripts/staging-preflight';
 import { apiRouter } from '../src/server/routes/api';
 
@@ -28,6 +30,22 @@ function copyFileIntoFixture(srcRoot: string, destRoot: string, relPath: string)
   const dest = path.join(destRoot, relPath);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(src, dest);
+}
+
+function captureCliJson(args: string[], env: NodeJS.ProcessEnv): { exitCode: number; result: StagingPreflightResult; rawOutput: string } {
+  const originalLog = console.log;
+  const captured: string[] = [];
+  console.log = (...items: unknown[]) => {
+    captured.push(items.map((i) => String(i)).join(' '));
+  };
+  try {
+    const exitCode = runStagingPreflightCli(args, env);
+    const rawOutput = captured.join('\n');
+    const result = JSON.parse(rawOutput) as StagingPreflightResult;
+    return { exitCode, result, rawOutput };
+  } finally {
+    console.log = originalLog;
+  }
 }
 
 export async function runStagingPreflightVerificationTests(): Promise<void> {
@@ -39,6 +57,8 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
   const suffix = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `vrisk_preflight_test_${suffix}_`));
   const repoRoot = process.cwd();
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  const isRoot = currentUid === 0;
 
   let passed = 0;
   const check = (cond: boolean, label: string) => {
@@ -48,6 +68,40 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
   };
 
   try {
+    // Prepare reusable clean 0750 temporary host-like directories (never touches real app storage)
+    const cliDataDir = path.join(tempRoot, 'host_staging_data');
+    const cliUploadsDir = path.join(tempRoot, 'host_staging_uploads');
+    fs.mkdirSync(cliDataDir, { mode: 0o750 });
+    fs.mkdirSync(cliUploadsDir, { mode: 0o750 });
+    fs.chmodSync(cliDataDir, 0o750);
+    fs.chmodSync(cliUploadsDir, 0o750);
+    let expectedHostUid = currentUid ?? 1000;
+    if (isRoot) {
+      fs.chownSync(cliDataDir, 1000, 1000);
+      fs.chownSync(cliUploadsDir, 1000, 1000);
+      expectedHostUid = 1000;
+    }
+
+    const validStagingEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: 'production',
+      DEPLOYMENT_ENV: 'staging',
+      PORT: '3000',
+      APP_BASE_URL: 'https://staging.videorisk.invalid',
+      MEDIA_TOKEN_SECRET: crypto.randomBytes(32).toString('hex'),
+      PAYMENT_PROVIDER: 'stripe',
+      PAYMENT_MODE: 'test',
+      STRIPE_SECRET_KEY: `sk_test_syntheticFixtureKey987654_${suffix}`,
+      STRIPE_WEBHOOK_SECRET: `whsec_syntheticFixtureWhsec987654${alnumSuffix}`,
+      SMTP_HOST: 'smtp.videorisk.invalid',
+      SMTP_PORT: '587',
+      SMTP_SECURE: 'false',
+      SMTP_USER: `smtp_user_${alnumSuffix}`,
+      SMTP_PASS: `SmtpSyntheticPassNeverExpose_${suffix}`,
+      SMTP_FROM: 'VideoRisk Staging <no-reply@videorisk.invalid>',
+      DATABASE_PATH: path.join(cliDataDir, 'videorisk.db'),
+      TRUST_PROXY: '1',
+    };
+
     // -----------------------------------------------------------------
     // A. OFFLINE PREFLIGHT AGAINST CURRENT REPO (NO REAL CREDENTIALS)
     // -----------------------------------------------------------------
@@ -63,8 +117,18 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
     check(
       offlineResult.passed &&
         offlineResult.deploymentExecuted === false &&
+        offlineResult.verifiedHostStorage.length === 0 &&
         offlineResult.notVerifiedCloudHost.length >= 6,
       'A.1 Offline repo preflight passes cleanly with zero real credentials and deploymentExecuted=false'
+    );
+
+    const offlineCli = captureCliJson(['--mode=offline', '--json'], cleanOfflineEnv);
+    check(
+      offlineCli.exitCode === 0 &&
+        offlineCli.result.passed &&
+        offlineCli.result.deploymentExecuted === false &&
+        offlineCli.result.storageVerification.required === false,
+      'A.1b CLI --mode=offline --json continues to pass without real storage directories'
     );
 
     // -----------------------------------------------------------------
@@ -77,9 +141,15 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
         NODE_ENV: 'production',
         DEPLOYMENT_ENV: 'staging',
       },
+      storageCheck: {
+        dataDir: cliDataDir,
+        uploadsDir: cliUploadsDir,
+        expectedUid: expectedHostUid,
+      },
     });
     check(
       !missingEnvRes.passed &&
+        missingEnvRes.deploymentExecuted === false &&
         missingEnvRes.missingVariables.includes('APP_BASE_URL') &&
         missingEnvRes.missingVariables.includes('MEDIA_TOKEN_SECRET') &&
         missingEnvRes.missingVariables.includes('STRIPE_SECRET_KEY') &&
@@ -107,10 +177,16 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
         STRIPE_WEBHOOK_SECRET: syntheticSecretB,
         DATABASE_PATH: '/app/data/videorisk.db',
       },
+      storageCheck: {
+        dataDir: cliDataDir,
+        uploadsDir: cliUploadsDir,
+        expectedUid: expectedHostUid,
+      },
     });
     const serializedPlaceholderRes = JSON.stringify(placeholderEnvRes);
     check(
       !placeholderEnvRes.passed &&
+        placeholderEnvRes.deploymentExecuted === false &&
         placeholderEnvRes.placeholderVariables.includes('APP_BASE_URL') &&
         placeholderEnvRes.placeholderVariables.includes('MEDIA_TOKEN_SECRET') &&
         detectPlaceholderValue('sk_test_<placeholder>') !== null &&
@@ -123,23 +199,20 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
     const syntheticValidStagingRes = runStagingPreflight({
       mode: 'staging-env',
       rootDir: repoRoot,
-      env: {
-        NODE_ENV: 'production',
-        DEPLOYMENT_ENV: 'staging',
-        PORT: '3000',
-        APP_BASE_URL: 'https://staging.videorisk.invalid',
-        MEDIA_TOKEN_SECRET: crypto.randomBytes(32).toString('hex'),
-        PAYMENT_PROVIDER: 'stripe',
-        PAYMENT_MODE: 'test',
-        STRIPE_SECRET_KEY: `sk_test_syntheticFixtureKey987654_${suffix}`,
-        STRIPE_WEBHOOK_SECRET: `whsec_syntheticFixtureWhsec987654${alnumSuffix}`,
-        DATABASE_PATH: path.join(tempRoot, 'app_data', 'videorisk.db'),
-        TRUST_PROXY: '1',
+      env: validStagingEnv,
+      storageCheck: {
+        dataDir: cliDataDir,
+        uploadsDir: cliUploadsDir,
+        expectedUid: expectedHostUid,
       },
     });
     check(
-      syntheticValidStagingRes.passed,
-      'A.4 Valid non-placeholder synthetic Staging config passes staging-env preflight'
+      syntheticValidStagingRes.passed &&
+        syntheticValidStagingRes.deploymentExecuted === false &&
+        syntheticValidStagingRes.storageVerification.dataDirVerified &&
+        syntheticValidStagingRes.storageVerification.uploadsDirVerified &&
+        syntheticValidStagingRes.verifiedHostStorage.length === 1,
+      'A.4 Valid non-placeholder synthetic Staging config with 0750 host storage passes staging-env preflight'
     );
 
     // Staging vs Production cross-contamination guards
@@ -159,15 +232,21 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
         DATABASE_PATH: path.join(tempRoot, 'app_data', 'videorisk.db'),
         VERCEL_ENV: 'production',
       },
+      storageCheck: {
+        dataDir: cliDataDir,
+        uploadsDir: cliUploadsDir,
+        expectedUid: expectedHostUid,
+      },
     });
     check(
       !prodCrossRes.passed &&
+        prodCrossRes.deploymentExecuted === false &&
         !JSON.stringify(prodCrossRes).includes(`sk_live_ForbiddenInStaging_${suffix}`),
       'A.5 Staging preflight blocks production DEPLOYMENT_ENV, live payment mode, sk_live_, and VERCEL_ENV=production without exposing key'
     );
 
     // -----------------------------------------------------------------
-    // B. PERSISTENT STORAGE SAFETY CHECKS (TEMP DIRS ONLY)
+    // B. PERSISTENT STORAGE SAFETY CHECKS (TEMP DIRS & CLI ARGS ONLY)
     // -----------------------------------------------------------------
     const safeDataDir = path.join(tempRoot, 'safe_data');
     const safeUploadsDir = path.join(tempRoot, 'safe_uploads');
@@ -186,7 +265,10 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
         databasePath: path.join(safeDataDir, 'videorisk.db'),
       },
     });
-    check(safeStorageRes.passed, 'B.1 Non-symlink 0750 temporary storage directories pass preflight');
+    check(
+      safeStorageRes.passed && safeStorageRes.deploymentExecuted === false,
+      'B.1 Non-symlink 0750 temporary storage directories pass preflight'
+    );
 
     // Symlink dir, world-writable dir, :memory: DB, and production DB collision
     const symlinkUploads = path.join(tempRoot, 'symlink_uploads');
@@ -215,11 +297,13 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
       storageCheck: {
         dataDir: worldWritableDir,
         uploadsDir: symlinkUploads,
+        expectedUid: expectedHostUid,
       },
     });
     const unsafeCodes = new Set(unsafeStorageRes.findings.filter((f) => f.status === 'FAIL').map((f) => f.code));
     check(
       !unsafeStorageRes.passed &&
+        unsafeStorageRes.deploymentExecuted === false &&
         unsafeCodes.has('STORAGE_WORLD_WRITABLE') &&
         unsafeCodes.has('STORAGE_SYMLINK_REJECTED') &&
         unsafeCodes.has('STAGING_TARGETS_PRODUCTION_DB'),
@@ -233,8 +317,139 @@ export async function runStagingPreflightVerificationTests(): Promise<void> {
     });
     check(
       !memoryDbRes.passed &&
+        memoryDbRes.deploymentExecuted === false &&
         memoryDbRes.findings.some((f) => f.status === 'FAIL' && f.code === 'MEMORY_DB_FORBIDDEN_IN_STAGING'),
       'B.3 In-memory SQLite DATABASE_PATH fails closed'
+    );
+
+    // B.4 CLI --mode=staging-env valid 0750 directories with expected UID & JSON secret redaction
+    const validCliArgs = [
+      '--mode=staging-env',
+      `--data-dir=${cliDataDir}`,
+      `--uploads-dir=${cliUploadsDir}`,
+      ...(isRoot ? [] : [`--expected-uid=${expectedHostUid}`]),
+      '--json',
+    ];
+    const validCli = captureCliJson(validCliArgs, validStagingEnv);
+    check(
+      validCli.exitCode === 0 &&
+        validCli.result.passed &&
+        validCli.result.deploymentExecuted === false &&
+        validCli.result.storageVerification.required === true &&
+        validCli.result.storageVerification.dataDirVerified === true &&
+        validCli.result.storageVerification.uploadsDirVerified === true &&
+        validCli.result.storageVerification.expectedUid === expectedHostUid &&
+        !validCli.rawOutput.includes(validStagingEnv.MEDIA_TOKEN_SECRET!) &&
+        !validCli.rawOutput.includes(validStagingEnv.STRIPE_SECRET_KEY!) &&
+        !validCli.rawOutput.includes(validStagingEnv.STRIPE_WEBHOOK_SECRET!) &&
+        !validCli.rawOutput.includes(validStagingEnv.SMTP_PASS!),
+      'B.4 CLI --mode=staging-env passes for valid 0750 directories owned by expected UID and leaks zero secrets in JSON'
+    );
+
+    // B.5 Missing --data-dir fails closed
+    const missingDataCli = captureCliJson(
+      ['--mode=staging-env', `--uploads-dir=${cliUploadsDir}`, `--expected-uid=${expectedHostUid}`, '--json'],
+      validStagingEnv
+    );
+    check(
+      missingDataCli.exitCode === 1 &&
+        !missingDataCli.result.passed &&
+        missingDataCli.result.deploymentExecuted === false &&
+        missingDataCli.result.findings.some((f) => f.status === 'FAIL' && f.code === 'MISSING_STAGING_DATA_DIR'),
+      'B.5 CLI --mode=staging-env fails closed when --data-dir is missing'
+    );
+
+    // B.6 Missing --uploads-dir fails closed
+    const missingUploadsCli = captureCliJson(
+      ['--mode=staging-env', `--data-dir=${cliDataDir}`, `--expected-uid=${expectedHostUid}`, '--json'],
+      validStagingEnv
+    );
+    check(
+      missingUploadsCli.exitCode === 1 &&
+        !missingUploadsCli.result.passed &&
+        missingUploadsCli.result.deploymentExecuted === false &&
+        missingUploadsCli.result.findings.some((f) => f.status === 'FAIL' && f.code === 'MISSING_STAGING_UPLOADS_DIR'),
+      'B.6 CLI --mode=staging-env fails closed when --uploads-dir is missing'
+    );
+
+    // B.7 Nonexistent directory fails closed
+    const missingPathCli = captureCliJson(
+      [
+        '--mode=staging-env',
+        `--data-dir=${path.join(tempRoot, 'does_not_exist_data')}`,
+        `--uploads-dir=${cliUploadsDir}`,
+        `--expected-uid=${expectedHostUid}`,
+        '--json',
+      ],
+      validStagingEnv
+    );
+    check(
+      missingPathCli.exitCode === 1 &&
+        !missingPathCli.result.passed &&
+        missingPathCli.result.deploymentExecuted === false &&
+        missingPathCli.result.findings.some((f) => f.status === 'FAIL' && f.code === 'STORAGE_DIR_MISSING'),
+      'B.7 CLI --mode=staging-env fails closed when a storage directory does not exist'
+    );
+
+    // B.8 Relative paths fail closed
+    const relativePathCli = captureCliJson(
+      [
+        '--mode=staging-env',
+        '--data-dir=relative/data',
+        '--uploads-dir=./relative_uploads',
+        `--expected-uid=${expectedHostUid}`,
+        '--json',
+      ],
+      validStagingEnv
+    );
+    check(
+      relativePathCli.exitCode === 1 &&
+        !relativePathCli.result.passed &&
+        relativePathCli.result.deploymentExecuted === false &&
+        relativePathCli.result.findings.filter((f) => f.status === 'FAIL' && f.code === 'RELATIVE_STORAGE_PATH_REJECTED').length === 2,
+      'B.8 CLI --mode=staging-env rejects relative storage paths fail closed'
+    );
+
+    // B.9 Symlink & world-writable rejected via CLI
+    const badPermCli = captureCliJson(
+      [
+        '--mode=staging-env',
+        `--data-dir=${worldWritableDir}`,
+        `--uploads-dir=${symlinkUploads}`,
+        `--expected-uid=${expectedHostUid}`,
+        '--json',
+      ],
+      validStagingEnv
+    );
+    const badPermCodes = new Set(badPermCli.result.findings.filter((f) => f.status === 'FAIL').map((f) => f.code));
+    check(
+      badPermCli.exitCode === 1 &&
+        !badPermCli.result.passed &&
+        badPermCli.result.deploymentExecuted === false &&
+        badPermCodes.has('STORAGE_WORLD_WRITABLE') &&
+        badPermCodes.has('STORAGE_SYMLINK_REJECTED'),
+      'B.9 CLI --mode=staging-env rejects world-writable (0777) and symlink directories'
+    );
+
+    // B.10 Incorrect UID ownership fails closed (tests actual UID 0 vs default 1000 when running as root, or expectedUid mismatch otherwise)
+    const wrongUidArgs = isRoot
+      ? ['--mode=staging-env', `--data-dir=${safeDataDir}`, `--uploads-dir=${cliUploadsDir}`, '--json']
+      : [
+          '--mode=staging-env',
+          `--data-dir=${cliDataDir}`,
+          `--uploads-dir=${cliUploadsDir}`,
+          `--expected-uid=${(currentUid ?? 1000) + 1}`,
+          '--json',
+        ];
+    const wrongUidCli = captureCliJson(wrongUidArgs, validStagingEnv);
+    check(
+      wrongUidCli.exitCode === 1 &&
+        !wrongUidCli.result.passed &&
+        wrongUidCli.result.deploymentExecuted === false &&
+        wrongUidCli.result.findings.some((f) => f.status === 'FAIL' && f.code === 'STORAGE_UID_MISMATCH') &&
+        !wrongUidCli.rawOutput.includes(validStagingEnv.MEDIA_TOKEN_SECRET!) &&
+        !wrongUidCli.rawOutput.includes(validStagingEnv.STRIPE_SECRET_KEY!),
+      'B.10 CLI --mode=staging-env fails closed on UID mismatch without revealing secrets'
     );
 
     // -----------------------------------------------------------------

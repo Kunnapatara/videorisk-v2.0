@@ -44,8 +44,19 @@ export interface StagingPreflightOptions {
     uploadsDir?: string;
     databasePath?: string;
     expectedUid?: number;
+    expectedUidError?: string;
+    requireDirectories?: boolean;
     runTempWriteProbe?: boolean;
   };
+}
+
+export interface StorageVerificationSummary {
+  required: boolean;
+  dataDirProvided: boolean;
+  uploadsDirProvided: boolean;
+  expectedUid: number | null;
+  dataDirVerified: boolean;
+  uploadsDirVerified: boolean;
 }
 
 export interface StagingPreflightResult {
@@ -55,7 +66,9 @@ export interface StagingPreflightResult {
   findings: PreflightFinding[];
   missingVariables: string[];
   placeholderVariables: string[];
+  storageVerification: StorageVerificationSummary;
   verifiedOffline: string[];
+  verifiedHostStorage: string[];
   notVerifiedCloudHost: string[];
 }
 
@@ -105,7 +118,13 @@ export function detectPlaceholderValue(rawValue: string | undefined | null): str
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
 
-  if (/<[^>]+>/.test(trimmed)) return 'angle_bracket_placeholder';
+  const bracketMatches = trimmed.match(/<[^>]+>/g) || [];
+  for (const match of bracketMatches) {
+    const inner = match.slice(1, -1).trim();
+    if (!/^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(inner)) {
+      return 'angle_bracket_placeholder';
+    }
+  }
   if (/^(.)\1{5,}$/.test(trimmed)) return 'repeated_character_literal';
 
   const markerSubstrings = [
@@ -176,9 +195,20 @@ function checkDirectorySafety(
   dirPath: string,
   label: string,
   findings: PreflightFinding[],
-  expectedUid?: number
-): void {
+  expectedUid?: number,
+  options: { requireAbsolute?: boolean } = {}
+): boolean {
   const trimmed = dirPath.trim();
+  if (!trimmed) {
+    findings.push({
+      category: 'B_STORAGE',
+      status: 'FAIL',
+      code: 'STORAGE_DIR_EMPTY',
+      message: `${label} path cannot be empty.`,
+    });
+    return false;
+  }
+
   if (/[\0\r\n]/.test(trimmed)) {
     findings.push({
       category: 'B_STORAGE',
@@ -186,7 +216,17 @@ function checkDirectorySafety(
       code: 'UNSAFE_PATH_CHARS',
       message: `${label} contains unsafe control characters.`,
     });
-    return;
+    return false;
+  }
+
+  if (options.requireAbsolute && !path.isAbsolute(trimmed)) {
+    findings.push({
+      category: 'B_STORAGE',
+      status: 'FAIL',
+      code: 'RELATIVE_STORAGE_PATH_REJECTED',
+      message: `${label} must be an explicit absolute host path (got '${trimmed}').`,
+    });
+    return false;
   }
 
   let lstat: fs.Stats;
@@ -197,9 +237,9 @@ function checkDirectorySafety(
       category: 'B_STORAGE',
       status: 'FAIL',
       code: err?.code === 'ENOENT' ? 'STORAGE_DIR_MISSING' : 'STORAGE_STAT_FAILED',
-      message: `${label} does not exist or cannot be inspected.`,
+      message: `${label} (${trimmed}) does not exist or cannot be inspected.`,
     });
-    return;
+    return false;
   }
 
   if (lstat.isSymbolicLink()) {
@@ -207,9 +247,9 @@ function checkDirectorySafety(
       category: 'B_STORAGE',
       status: 'FAIL',
       code: 'STORAGE_SYMLINK_REJECTED',
-      message: `${label} must be a real directory, not a symbolic link.`,
+      message: `${label} (${trimmed}) must be a real directory, not a symbolic link.`,
     });
-    return;
+    return false;
   }
 
   if (!lstat.isDirectory()) {
@@ -217,9 +257,9 @@ function checkDirectorySafety(
       category: 'B_STORAGE',
       status: 'FAIL',
       code: 'STORAGE_NOT_DIRECTORY',
-      message: `${label} is not a directory.`,
+      message: `${label} (${trimmed}) is not a directory.`,
     });
-    return;
+    return false;
   }
 
   const permBits = lstat.mode & 0o777;
@@ -230,7 +270,7 @@ function checkDirectorySafety(
       code: 'STORAGE_WORLD_WRITABLE',
       message: `${label} permissions (0${permBits.toString(8)}) are world-writable; expected 0750 or 0700.`,
     });
-    return;
+    return false;
   }
 
   if (typeof expectedUid === 'number' && typeof lstat.uid === 'number' && lstat.uid !== expectedUid) {
@@ -240,7 +280,17 @@ function checkDirectorySafety(
       code: 'STORAGE_UID_MISMATCH',
       message: `${label} owner UID (${lstat.uid}) does not match expected UID ${expectedUid}.`,
     });
-    return;
+    return false;
+  }
+
+  if ((permBits & 0o700) !== 0o700) {
+    findings.push({
+      category: 'B_STORAGE',
+      status: 'FAIL',
+      code: 'STORAGE_OWNER_NOT_RWX',
+      message: `${label} owner permissions (0${permBits.toString(8)}) must include read/write/execute (e.g. 0750 or 0700).`,
+    });
+    return false;
   }
 
   try {
@@ -252,15 +302,16 @@ function checkDirectorySafety(
       code: 'STORAGE_NOT_WRITABLE',
       message: `${label} lacks read/write/execute permissions.`,
     });
-    return;
+    return false;
   }
 
   findings.push({
     category: 'B_STORAGE',
     status: 'PASS',
     code: 'STORAGE_DIR_SAFE',
-    message: `${label} is a non-symlink directory with safe permissions (0${permBits.toString(8)}).`,
+    message: `${label} (${trimmed}) is a verified non-symlink directory (mode 0${permBits.toString(8)}, uid ${lstat.uid}).`,
   });
+  return true;
 }
 
 export function runStagingPreflight(options: StagingPreflightOptions = {}): StagingPreflightResult {
@@ -583,21 +634,71 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
     }
   }
 
-  if (options.storageCheck?.dataDir) {
-    checkDirectorySafety(
-      options.storageCheck.dataDir,
-      'Staging dataDir',
-      findings,
-      options.storageCheck.expectedUid
-    );
+  const requireDirectories = options.storageCheck?.requireDirectories ?? mode === 'staging-env';
+  const resolvedExpectedUid =
+    options.storageCheck?.expectedUid !== undefined
+      ? options.storageCheck.expectedUid
+      : mode === 'staging-env'
+        ? 1000
+        : undefined;
+
+  if (options.storageCheck?.expectedUidError) {
+    pushFinding({
+      category: 'B_STORAGE',
+      status: 'FAIL',
+      code: 'INVALID_EXPECTED_UID',
+      message: options.storageCheck.expectedUidError,
+    });
   }
-  if (options.storageCheck?.uploadsDir) {
-    checkDirectorySafety(
-      options.storageCheck.uploadsDir,
-      'Staging uploadsDir',
-      findings,
-      options.storageCheck.expectedUid
-    );
+
+  const rawDataDir = typeof options.storageCheck?.dataDir === 'string' ? options.storageCheck.dataDir.trim() : '';
+  const rawUploadsDir =
+    typeof options.storageCheck?.uploadsDir === 'string' ? options.storageCheck.uploadsDir.trim() : '';
+
+  const dataDirProvided = rawDataDir.length > 0;
+  const uploadsDirProvided = rawUploadsDir.length > 0;
+  let dataDirVerified = false;
+  let uploadsDirVerified = false;
+
+  if (requireDirectories) {
+    if (!dataDirProvided) {
+      pushFinding({
+        category: 'B_STORAGE',
+        status: 'FAIL',
+        code: 'MISSING_STAGING_DATA_DIR',
+        message:
+          'Staging preflight requires --data-dir=<absolute-host-path> (e.g. /var/lib/videorisk-staging/data); storage verification cannot be skipped.',
+      });
+    } else {
+      dataDirVerified = checkDirectorySafety(rawDataDir, 'Staging dataDir', findings, resolvedExpectedUid, {
+        requireAbsolute: true,
+      });
+    }
+
+    if (!uploadsDirProvided) {
+      pushFinding({
+        category: 'B_STORAGE',
+        status: 'FAIL',
+        code: 'MISSING_STAGING_UPLOADS_DIR',
+        message:
+          'Staging preflight requires --uploads-dir=<absolute-host-path> (e.g. /var/lib/videorisk-staging/uploads); storage verification cannot be skipped.',
+      });
+    } else {
+      uploadsDirVerified = checkDirectorySafety(
+        rawUploadsDir,
+        'Staging uploadsDir',
+        findings,
+        resolvedExpectedUid,
+        { requireAbsolute: true }
+      );
+    }
+  } else {
+    if (dataDirProvided) {
+      dataDirVerified = checkDirectorySafety(rawDataDir, 'Staging dataDir', findings, resolvedExpectedUid);
+    }
+    if (uploadsDirProvided) {
+      uploadsDirVerified = checkDirectorySafety(rawUploadsDir, 'Staging uploadsDir', findings, resolvedExpectedUid);
+    }
   }
 
   // Disposable temporary directory R/W probe (never touches repo data/ or uploads/)
@@ -786,6 +887,27 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
 
   const passed = !findings.some((f) => f.status === 'FAIL');
 
+  const verifiedHostStorage: string[] = [];
+  if (dataDirVerified && uploadsDirVerified) {
+    verifiedHostStorage.push(
+      `Host persistent storage directories verified non-symlink, non-world-writable (0750/0700), R/W/X accessible, and owned by UID ${resolvedExpectedUid ?? 'any'}`
+    );
+  }
+
+  const notVerifiedCloudHost: string[] = [
+    'Real Cloud Host provisioning (replicas: 1 container host)',
+    ...(dataDirVerified && uploadsDirVerified && resolvedExpectedUid === 1000
+      ? [
+          'Underlying Cloud Host block-volume filesystem type (confirm durable POSIX local/block disk, non-NFS, matching container mounts)',
+        ]
+      : ['Real persistent POSIX block-volume ownership (1000:1000) & permissions']),
+    'Real TLS certificate & reverse-proxy operation',
+    'Real Stripe Test Mode checkout & signed webhook delivery',
+    'Real SMTP password-reset email delivery',
+    'Real authenticated media playback after deployment (/api/media/token)',
+    'Live Cloud Host backup and restore drill (BR-01 through BR-06)',
+  ];
+
   return {
     mode,
     passed,
@@ -793,6 +915,14 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
     findings,
     missingVariables,
     placeholderVariables,
+    storageVerification: {
+      required: requireDirectories,
+      dataDirProvided,
+      uploadsDirProvided,
+      expectedUid: resolvedExpectedUid ?? null,
+      dataDirVerified,
+      uploadsDirVerified,
+    },
     verifiedOffline: [
       'Offline environment configuration & tier-separation guards (.env.example + validate-env)',
       'Offline storage path safety & disposable temporary R/W probe',
@@ -800,26 +930,52 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
       'Offline security/TLS documentation vs server.ts consistency check',
       'Offline backup bundle documentation & parity-plan alignment',
     ],
-    notVerifiedCloudHost: [
-      'Real Cloud Host provisioning (replicas: 1 container host)',
-      'Real persistent POSIX block-volume ownership (1000:1000) & permissions',
-      'Real TLS certificate & reverse-proxy operation',
-      'Real Stripe Test Mode checkout & signed webhook delivery',
-      'Real SMTP password-reset email delivery',
-      'Real authenticated media playback after deployment (/api/media/token)',
-      'Live Cloud Host backup and restore drill (BR-01 through BR-06)',
-    ],
+    verifiedHostStorage,
+    notVerifiedCloudHost,
   };
 }
 
-export function runStagingPreflightCli(args = process.argv.slice(2)): number {
+export function runStagingPreflightCli(
+  args = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env
+): number {
   let mode: PreflightMode = 'offline';
+  let dataDir: string | undefined;
+  let uploadsDir: string | undefined;
+  let expectedUid: number | undefined;
+  let expectedUidError: string | undefined;
+
   for (const arg of args) {
     if (arg === '--mode=staging-env') mode = 'staging-env';
-    if (arg === '--mode=offline') mode = 'offline';
+    else if (arg === '--mode=offline') mode = 'offline';
+    else if (arg.startsWith('--data-dir=')) dataDir = arg.slice('--data-dir='.length);
+    else if (arg.startsWith('--uploads-dir=')) uploadsDir = arg.slice('--uploads-dir='.length);
+    else if (arg.startsWith('--expected-uid=')) {
+      const rawUid = arg.slice('--expected-uid='.length).trim();
+      if (!/^(0|[1-9]\d*)$/.test(rawUid)) {
+        expectedUidError = `Invalid --expected-uid='${rawUid}'; expected a non-negative integer UID (e.g. --expected-uid=1000).`;
+      } else {
+        const parsed = Number(rawUid);
+        if (!Number.isSafeInteger(parsed)) {
+          expectedUidError = `Invalid --expected-uid='${rawUid}'; value exceeds safe integer range.`;
+        } else {
+          expectedUid = parsed;
+        }
+      }
+    }
   }
+
   const asJson = args.includes('--json');
-  const result = runStagingPreflight({ mode });
+  const result = runStagingPreflight({
+    mode,
+    env,
+    storageCheck: {
+      dataDir,
+      uploadsDir,
+      expectedUid,
+      expectedUidError,
+    },
+  });
 
   if (asJson) {
     console.log(JSON.stringify(result, null, 2));
@@ -835,11 +991,25 @@ export function runStagingPreflightCli(args = process.argv.slice(2)): number {
     for (const item of result.verifiedOffline) {
       console.log(`  • VERIFIED (Offline): ${item}`);
     }
+    if (result.verifiedHostStorage.length > 0) {
+      console.log('\nVerified Real Host Storage:');
+      for (const item of result.verifiedHostStorage) {
+        console.log(`  • VERIFIED (Real Host Storage): ${item}`);
+      }
+    }
     console.log('\nStill NOT VERIFIED (Requires Live Cloud Staging Host & Credentials):');
     for (const item of result.notVerifiedCloudHost) {
       console.log(`  • NOT VERIFIED: ${item}`);
     }
-    console.log(`\nPreflight Status: ${result.passed ? 'PASS (OFFLINE GATE ONLY)' : 'FAIL (BLOCKED)'}`);
+    console.log(
+      `\nPreflight Status: ${
+        result.passed
+          ? result.mode === 'staging-env'
+            ? 'PASS (STAGING ENV + HOST STORAGE GATE)'
+            : 'PASS (OFFLINE GATE ONLY)'
+          : 'FAIL (BLOCKED)'
+      }`
+    );
   }
 
   return result.passed ? 0 : 1;
