@@ -93,7 +93,7 @@ VideoRisk separates runtime build hardening (`NODE_ENV`) from deployment tier an
 - [ ] Staging Test Mode `STRIPE_PRICE_CREATOR`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_AGENCY`, `STRIPE_PRICE_AUDIT_ONCE`.
 - [ ] Staging SMTP configured (`SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` / `EMAIL_FROM`) for password reset verification.
 - [ ] `DATABASE_PATH=/app/data/videorisk.db` on dedicated Staging persistent volume + `uploads/` mount (`MEDIA_RETENTION_HOURS=168`, `TEMP_ARTIFACT_RETENTION_HOURS=24`, `RETENTION_CLEANUP_ENABLED=true` after sign-off).
-- [ ] Run fail-closed preflight validator: `npm run validate:env -- --mode=staging`.
+- [ ] Run fail-closed preflight validator on Build/Dev Workspace or CI (requires `tsx` + source tree, not runtime container): `npm run validate:env -- --mode=staging`.
 
 ### C. Production Environment Checklist (`DEPLOYMENT_ENV=production`)
 - [ ] Distinct isolated domain `APP_BASE_URL=https://<your-production-domain>` and HTTPS reverse proxy with `TRUST_PROXY` configured.
@@ -102,7 +102,7 @@ VideoRisk separates runtime build hardening (`NODE_ENV`) from deployment tier an
 - [ ] Live Stripe credentials (`STRIPE_SECRET_KEY=sk_live_...`, Production `STRIPE_WEBHOOK_SECRET=whsec_...`) and all 4 Live `STRIPE_PRICE_*` env vars configured (never activate prior to passing Production Release Gates).
 - [ ] Production SMTP credentials verified end-to-end (`POST /api/auth/forgot-password` real delivery).
 - [ ] Dedicated persistent Production volume for `/app/data` and `/app/uploads` + automated off-host encrypted backups configured.
-- [ ] Run fail-closed preflight validator: `npm run validate:env -- --mode=production`.
+- [ ] Run fail-closed preflight validator on Build/Dev Workspace or CI (requires `tsx` + source tree, not runtime container): `npm run validate:env -- --mode=production`.
 
 ---
 
@@ -122,7 +122,7 @@ VideoRisk uses local **SQLite with WAL mode** (`DATABASE_PATH`, default `data/vi
 ### A. Online SQLite Backup (`createBackup` / `VACUUM INTO`)
 VideoRisk provides transactional online SQLite backups via `SqliteStorageRepository.createBackup(backupFilePath)` (using SQLite `VACUUM INTO` inside `writeLock`, setting mode `0o600`, and validating `PRAGMA integrity_check` read-only on the generated snapshot) as well as inventory/rotation planning in `backupManagerService.ts`.
 
-For host/operator scheduled backups of **both database state and uploaded media**:
+For host/operator scheduled backups of **both database state and uploaded media** (executed on the **Cloud Host**, not inside the `runner` container, as `sqlite3` CLI is not bundled in the image):
 ```bash
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP_DIR="/var/backups/videorisk/${TS}"
@@ -136,26 +136,32 @@ chmod 600 "${BACKUP_DIR}/videorisk.db"
 # 2. Verify snapshot integrity immediately
 sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;"   # must output: ok
 sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;" # must output nothing
+SCHEMA_VERSION=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
 
 # 3. Synchronize uploaded media & thumbnails (point-in-time archive paired with DB snapshot)
 tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk uploads
-sha256sum "${BACKUP_DIR}/videorisk.db" "${BACKUP_DIR}/uploads.tar.gz" > "${BACKUP_DIR}/SHA256SUMS"
+chmod 600 "${BACKUP_DIR}/uploads.tar.gz"
+printf '{"backupVersion":"%s","createdAtUtc":"%s","schemaMigrationVersion":%s}\n' "${TS}" "${TS}" "${SCHEMA_VERSION}" > "${BACKUP_DIR}/manifest.json"
+chmod 600 "${BACKUP_DIR}/manifest.json"
+(cd "${BACKUP_DIR}" && sha256sum videorisk.db uploads.tar.gz manifest.json > SHA256SUMS && chmod 600 SHA256SUMS)
 ```
 
 ### B. Restore Procedure (Database + Uploads Synchronized Recovery)
 Always quiesce/stop the VideoRisk writer process before restoring files:
-1. Stop VideoRisk service (`docker stop videorisk-prod` or `systemctl stop videorisk`) so zero writes occur.
-2. Verify backup checksums (`sha256sum -c SHA256SUMS`) and snapshot integrity (`PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, required 16 core tables & migration version verified via `SqliteStorageRepository.restoreBackup` / `backupManagerService.verifyBackupRecovery`).
-3. Preserve a safety copy of the current state (including `.db-wal` and `.db-shm`) before replacing anything:
+1. Stop VideoRisk service (`docker stop -t 15 videorisk-staging` or `systemctl stop videorisk`) so zero writes occur.
+2. Verify backup checksums (`sha256sum -c SHA256SUMS`) and snapshot integrity (`PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, required 25 core tables & migration version `>= 16` verified via `SqliteStorageRepository.restoreBackup` / `backupManagerService.verifyRecoveryFromBackup`).
+3. Preserve a full safety copy of the current state (SQLite `.db`/`.db-wal`/`.db-shm` **and** `uploads/`) before replacing anything:
    ```bash
    SAFETY_DIR="/var/backups/videorisk/pre_restore_$(date -u +%Y%m%dT%H%M%SZ)"
-   mkdir -p "${SAFETY_DIR}"
-   cp -a /var/lib/videorisk/data/videorisk.db* "${SAFETY_DIR}/" || true
+   mkdir -p "${SAFETY_DIR}/data"
+   chmod 700 "${SAFETY_DIR}"
+   cp -a /var/lib/videorisk/data/videorisk.db* "${SAFETY_DIR}/data/" || true
+   tar -czf "${SAFETY_DIR}/uploads.tar.gz" -C /var/lib/videorisk uploads
    ```
 4. Atomically restore the verified SQLite snapshot to `/var/lib/videorisk/data/videorisk.db` and remove any stale `-wal`/`-shm` sidecars belonging only to the replaced database file (so SQLite does not replay old WAL pages onto the restored snapshot).
-5. Extract matching `${BACKUP_DIR}/uploads.tar.gz` into `/var/lib/videorisk/` while ensuring UID/GID permissions match runtime (`chown -R 1000:1000`).
-6. Start VideoRisk in maintenance/staging verification or single-writer mode and check `GET /api/health/readiness` (`checks.database.ok === true`, `checks.storage.ok === true`).
-7. **Failed-Restore Safety**: If verification fails at startup, stop immediately and restore `${SAFETY_DIR}/videorisk.db*` — never leave half-restored DB and unmatched `uploads/` active together.
+5. Clear stale files under `/var/lib/videorisk/uploads` and extract matching `${BACKUP_DIR}/uploads.tar.gz` into `/var/lib/videorisk/` while ensuring UID/GID permissions match runtime (`chown -R 1000:1000`).
+6. Start VideoRisk in maintenance/staging verification or single-writer mode and check `GET /api/health/readiness` (`status === "ready"`, `checks.database.status === "healthy"`, `checks.storage.status === "healthy"`).
+7. **Failed-Restore Safety**: If verification fails at startup, stop immediately and restore `${SAFETY_DIR}/data/videorisk.db*` and `${SAFETY_DIR}/uploads.tar.gz` — never leave half-restored DB and unmatched `uploads/` active together.
 
 ---
 
@@ -179,21 +185,21 @@ Always quiesce/stop the VideoRisk writer process before restoring files:
 
 ## 9. Health Checks & Monitoring
 
-- **Liveness**: `GET /api/health/liveness` (HTTP `200` with `{ status: 'alive' }`, zero external I/O; used by Docker `HEALTHCHECK`).
-- **Readiness**: `GET /api/health/readiness` (HTTP `200` when ready, `503` when degraded; inspects `checks.database`, `checks.storage`, `checks.mediaSecurity`, `checks.billing`, `checks.whisperStt`, including disk capacity check).
+- **Liveness**: `GET /api/health/liveness` (HTTP `200` with `{ status: 'ok', uptimeSeconds, timestamp }`, zero external I/O; used by Docker `HEALTHCHECK`).
+- **Readiness**: `GET /api/health/readiness` (HTTP `200` when ready, `503` when degraded; inspects `checks.database`, `checks.storage`, `checks.mediaSecurity`, `checks.billing`, `checks.whisperStt`).
 
 ---
 
 ## 10. External Integrations: Stripe Test Mode & SMTP Email Verification
 
 ### A. Stripe Test Mode Checklist (`docs/STRIPE_TEST_MODE_RUNBOOK.md`)
-1. Confirm `DEPLOYMENT_ENV=staging` and `npm run validate:env -- --mode=staging` exits `0`.
-2. Run preflight CLI: `npm run verify:stripe:e2e -- --preflight-only --json`.
+1. On a Build/Dev Workspace or CI checkout (requires `tsx` + source tree, not the `runner` Docker container), confirm `DEPLOYMENT_ENV=staging` and `npm run validate:env -- --mode=staging` exits `0`.
+2. Run preflight CLI in an isolated workspace shell (with `DATABASE_PATH` unset so it does not match `videorisk.db`): `env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only --json`.
 3. Configure Stripe Webhook endpoint (`https://staging.<domain>/api/billing/webhook`) or `stripe listen --forward-to ...` subscribing to `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, and `charge.refunded`.
 4. Complete real Category 2 Checkout in Staging for subscription (`creator`/`pro`/`agency`) and one-time (`audit_once`), verifying signature validation, duplicate webhook idempotency (`webhook_events`), subscription status transitions, portal redirects, payment failures, and partial/full refund credit reconciliation.
 
 ### B. SMTP Email Delivery Checklist (`POST /api/auth/forgot-password`)
-- `emailService.ts` uses Nodemailer (`10s` connection / `15s` greeting / `15s` socket timeouts), validates `SMTP_FROM`/`EMAIL_FROM` against CRLF injection, enforces HTTPS reset links (`resolvePasswordResetAppBaseUrl`) in staging/production, and redacts credentials/tokens in logs.
+- `emailService.ts` uses Nodemailer (`10s` connection / `10s` greeting / `15s` socket timeouts), validates `SMTP_FROM`/`EMAIL_FROM` against CRLF injection, enforces HTTPS reset links (`resolvePasswordResetAppBaseUrl`) in staging/production, and redacts credentials/tokens in logs.
 - Before Staging sign-off / Production go-live:
   1. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE` (`true` for port `465`, `false` + STARTTLS for `587`), `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` / `EMAIL_FROM`.
   2. Verify DNS SPF / DKIM / DMARC records for the sending domain.

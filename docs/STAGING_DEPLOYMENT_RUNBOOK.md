@@ -1,7 +1,8 @@
 # VideoRisk v2.0 — Staging Deployment Runbook
 
-> **Baseline Reference:** Prepared from repository `Kunnapatara/videorisk-v2.0` (`main` @ `c1900b29d736f5966ad455c3b67592f9463f0a49`, CI Run #3 `47491301671`).
+> **Baseline Reference:** Prepared from repository `Kunnapatara/videorisk-v2.0` (`main` @ `96ee93f755e4a0f115275ca9043c09b0f919b9db`, GitHub Actions CI Run #4 — SUCCESS).
 > **Deployment Boundary Notice:** Preparing this runbook, `.env.example`, and local builds does NOT deploy VideoRisk to Staging. Never report Staging as deployed or verified until the application is actually running on the target Staging host and passes every smoke test below.
+> **Related Staging Plans:** `docs/STAGING_READINESS_CHECKLIST.md`, `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`, `docs/BACKUP_RESTORE_TEST_PLAN.md`.
 
 ---
 
@@ -137,24 +138,63 @@ See `.env.example` for placeholder syntax and copy-safe defaults. Never commit r
 
 ---
 
-## 6. Step-by-Step Staging Deployment Procedure
+## 6. Command Execution Environment Matrix
 
-1. **Provision Host Environment File** (never inside repo):
+The `Dockerfile` `runner` stage installs production-only dependencies (`npm ci --omit=dev`) and copies **only** `dist/` and `dist-server/server.mjs`. It intentionally omits `tsx`, `typescript`, `scripts/`, `src/`, `tests/`, `sqlite3`, and `jq`. Run each command strictly in its supported environment:
+
+| Command / Tool | Supported Execution Environment | Runtime Container (`docker exec`)? | Requirements & Operational Notes |
+| :--- | :--- | :--- | :--- |
+| `npm run validate:env -- --mode=staging` | **Build/Dev Workspace**, **CI Environment**, or **Host Repository Checkout** (with full `npm ci`) | **NO** (`tsx` and `scripts/validate-env.ts` are absent in `runner`) | Requires `tsx` (`devDependencies`), `scripts/`, `src/`, and Staging env vars sourced in the workspace/CI shell (do not copy real secrets into Git). |
+| `npm run verify:stripe:e2e -- --preflight-only` | **Build/Dev Workspace**, **CI Environment**, or **Host Repository Checkout** (with full `npm ci`) | **NO** (`tsx` and `scripts/` are absent in `runner`) | Safety Guard 3 in `scripts/verify-stripe-test-mode-e2e.ts` rejects any `DATABASE_PATH` matching `videorisk.db`. If `staging.env` exports `DATABASE_PATH=/app/data/videorisk.db`, run with `env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only` so it uses an isolated `os.tmpdir()` DB. |
+| `npm run lint`, `npm test`, `npm run build` | **Build/Dev Workspace** or **CI Environment** | **NO** | Requires `devDependencies` (`tsc`, `tsx`, `vite`, `esbuild`). |
+| `docker build -t videorisk:staging-<sha> .` | **Docker Build Environment** (Build/Dev Workspace or CI Runner) | **NO** | Executes `npm ci` + `npm run build` inside `builder` stage, then emits slim `runner` image. |
+| `node dist-server/server.mjs` (`npm start`) | **Running Application Container** (`videorisk-staging`) | **YES** (Container `CMD`) | Runs as UID `1000` (`node`) using only `dist/`, `dist-server/`, and `node_modules` (`--omit=dev`). |
+| `ffmpeg`, `ffprobe`, `tesseract` (`eng`, `tha`) | **Running Application Container** & **CI Environment** | **YES** | Installed natively via `apt-get` in `Dockerfile` `runner` stage. |
+| `sqlite3`, `tar`, `sha256sum`, `curl`, `jq`, `stripe` CLI | **Cloud Host** (or operator workstation) | **NO** (`sqlite3`, `jq`, `stripe` CLI are not installed in `runner`) | Host backup/restore and external verification commands run on the Cloud Host against mounted `/var/lib/videorisk-staging/*` or over HTTPS. If `sqlite3` CLI is absent on the host, invoke `docker run`/`node -e` with Node 22 built-in `node:sqlite` (`DatabaseSync`) or install `sqlite3` on the host. |
+
+---
+
+## 7. Staging Deployment Checklist & Sequence
+
+Follow this 11-step sequence strictly in order before declaring Staging verified:
+
+| Step | Activity | Offline vs. External Requirement | Status / Owner Gate |
+| :--- | :--- | :--- | :--- |
+| **1. Select Cloud Provider** | Choose target hosting platform supporting single-replica containers, persistent POSIX block volumes, and TLS reverse proxy. | `[REQUIRES CLOUD PROVIDER]` | Operator / Infra |
+| **2. Provision persistent storage** | Create durable POSIX block volumes for `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` (`chown 1000:1000`, `chmod 750`). Never use NFS/SMB or ephemeral storage. | `[REQUIRES CLOUD PROVIDER]` (procedures prepared offline) | Host Volume Ready |
+| **3. Configure network and TLS** | Provision staging DNS (`staging.<domain>`), TLS certificates, reverse proxy (`client_max_body_size 520m`, `300s` timeouts, `X-Forwarded-*` headers, raw `/api/billing/webhook` passthrough). | `[REQUIRES CLOUD PROVIDER]` (Nginx template prepared offline) | HTTPS Active |
+| **4. Configure staging environment** | Populate `/etc/videorisk/staging.env` (`chmod 600`) with real `MEDIA_TOKEN_SECRET`, `APP_BASE_URL`, `STRIPE_SECRET_KEY=sk_test_...`, `STRIPE_WEBHOOK_SECRET=whsec_...`, `STRIPE_PRICE_*`, and Staging SMTP credentials. | `[REQUIRES EXTERNAL SERVICE & REAL CREDENTIALS]` (`.env.example` template prepared offline) | Host Secret File |
+| **5. Validate environment configuration** | Run `npm run validate:env -- --mode=staging` and `env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only` in Build/Dev Workspace or host checkout (script behavior verifiable offline; real staging `.env` validation requires Step 4 values). | `[OFFLINE-READY TOOLING]` / `[REQUIRES STAGING ENV VALUES FOR FINAL RUN]` | Exit `0` Required |
+| **6. Deploy** | Build/pull image (`docker build`), stop any prior container (`docker stop -t 15`), and launch single-replica container with `--env-file` and persistent volume mounts. | `[REQUIRES CLOUD PROVIDER]` (`Dockerfile` & CI image build verified offline) | Container Running |
+| **7. Verify application health** | Probe `/api/health/liveness` (`200`), `/api/health/readiness` (`200` with `database`, `storage`, `mediaSecurity`, `billing` healthy), security headers, and fail-closed Staging guards. | `[REQUIRES DEPLOYED STAGING HOST]` | Readiness `200` |
+| **8. Test database and upload persistence** | Register user, upload short MP4, run scan to `COMPLETED`, verify signed `/api/media/token` stream and `401`/`403` unauthenticated block, restart container (`docker restart -t 15`), and confirm DB + uploads persist. | `[REQUIRES DEPLOYED STAGING HOST]` | Persistence Verified |
+| **9. Test payment integration** | Execute real Stripe Test Mode Checkout (`4242...`), webhook signature checks, renewal, portal cancel, and partial/full refund correlation per `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md` & `docs/STRIPE_TEST_MODE_RUNBOOK.md`. | `[REQUIRES EXTERNAL SERVICE & REAL CREDENTIALS]` | `NOT VERIFIED` offline |
+| **10. Test email delivery** | Trigger `POST /api/auth/forgot-password` via real Staging SMTP, verify `devResetToken` omission, inbox arrival, and `POST /api/auth/reset-password` session revocation per `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`. | `[REQUIRES EXTERNAL SERVICE & REAL CREDENTIALS]` | `NOT VERIFIED` offline |
+| **11. Test backup and restore** | Execute Section 10 backup (`videorisk.db` + WAL checkpoint + `uploads.tar.gz` + manifest + `SHA256SUMS`), integrity verification, simulated data modification/loss, full restore, and restart check per `docs/BACKUP_RESTORE_TEST_PLAN.md`. | `[REQUIRES CLOUD PROVIDER]` (recovery logic verified offline; host drill pending) | `NOT VERIFIED` offline |
+
+---
+
+## 8. Step-by-Step Staging Deployment Commands
+
+1. **Provision Host Environment File** (on **Cloud Host**, never inside repo):
    Create `/etc/videorisk/staging.env` (`chmod 600`) populated with Section 5A + 5B variables and real Staging Test Mode credentials.
-2. **Validate Staging Configuration Fail-Closed**:
+2. **Validate Staging Configuration Fail-Closed** (on **Build/Dev Workspace**, **CI**, or **Host Repo Checkout** with `npm ci` — NOT inside runtime container):
    ```bash
+   # Load staging env vars into a temporary subshell on the workspace/host
    set -a && source /etc/videorisk/staging.env && set +a
    npm run validate:env -- --mode=staging
-   npm run verify:stripe:e2e -- --preflight-only
+
+   # Unset DATABASE_PATH=/app/data/videorisk.db so preflight uses an isolated os.tmpdir() SQLite DB
+   env -u DATABASE_PATH npm run verify:stripe:e2e -- --preflight-only --json
    ```
    Confirm exit code `0` with zero `ERROR` issues.
-3. **Prepare Durable Storage Mounts**:
+3. **Prepare Durable Storage Mounts** (on **Cloud Host**):
    Verify `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` sit on durable POSIX disk storage owned by `1000:1000`.
-4. **Build (or Pull CI-Verified) Container Image**:
+4. **Build (or Pull CI-Verified) Container Image** (on **Docker Build Environment**):
    ```bash
    docker build -t videorisk:staging-$(git rev-parse --short HEAD) .
    ```
-5. **Recreate Single-Replica Container**:
+5. **Recreate Single-Replica Container** (on **Cloud Host**):
    ```bash
    # Drain and remove previous staging container if present (never remove volume mounts)
    docker stop -t 15 videorisk-staging || true
@@ -169,11 +209,11 @@ See `.env.example` for placeholder syntax and copy-safe defaults. Never commit r
      -v /var/lib/videorisk-staging/uploads:/app/uploads \
      videorisk:staging-$(git rev-parse --short HEAD)
    ```
-6. **Verify Reverse Proxy + TLS + Smoke Test Checklist** (Section 7).
+6. **Verify Reverse Proxy + TLS + Smoke Test Checklist** (Section 9).
 
 ---
 
-## 7. Staging Deployment Smoke Test Checklist
+## 9. Staging Deployment Smoke Test Checklist
 
 Execute immediately after Staging container boot before declaring Staging verified:
 
@@ -192,21 +232,130 @@ Execute immediately after Staging container boot before declaring Staging verifi
 
 ---
 
-## 8. Staging Rollback Procedure
+## 10. Staging Backup, Rollback & Synchronized Restore Procedure
 
-If a Staging release fails readiness, smoke tests, or introduces a regression:
+> **Synchronization Principle:** Never restore a SQLite database without its matching `/app/uploads` archive (or restore `/app/uploads` out of sync with `scans`/`uploads` rows). Every backup bundle and pre-rollback snapshot MUST capture **both** SQLite state and `/var/lib/videorisk-staging/uploads`, plus version metadata and checksums.
+> **Host Tool Prerequisite:** Commands below run on the **Cloud Host** (not inside the `runner` container) and assume host `sqlite3`, `tar`, and `sha256sum`. If `sqlite3` CLI is unavailable on the host, install `sqlite3` or stop the container so WAL/SHM files can be archived consistently alongside `videorisk.db`.
 
-1. **Quiesce New Container**:
+### A. Paired Backup Procedure (Database + Uploads + Metadata + Verification)
+
+Execute before any Staging upgrade, schema migration, or scheduled backup window:
+
+```bash
+# Run on Cloud Host
+set -euo pipefail
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+BACKUP_VERSION="staging_${TS}_$(docker inspect -f '{{.Config.Image}}' videorisk-staging 2>/dev/null | tr '/:' '_' || echo 'manual')"
+BACKUP_DIR="/var/backups/videorisk-staging/${BACKUP_VERSION}"
+DATA_HOST_DIR="/var/lib/videorisk-staging/data"
+UPLOADS_HOST_DIR="/var/lib/videorisk-staging/uploads"
+
+mkdir -p "${BACKUP_DIR}/db_raw_copy"
+chmod 700 "${BACKUP_DIR}"
+
+# 1. Consistent online SQLite backup (checkpoints WAL pages into a standalone consistent .db file)
+sqlite3 "${DATA_HOST_DIR}/videorisk.db" ".backup '${BACKUP_DIR}/videorisk.db'"
+chmod 600 "${BACKUP_DIR}/videorisk.db"
+
+# 2. If container is stopped (quiesced) or WAL/SHM sidecars exist during cold backup, also preserve raw .db/.db-wal/.db-shm
+#    Note: Only copy raw -wal/-shm when writer is stopped; .backup above is already standalone when online.
+if ! docker ps -q -f "name=^videorisk-staging$" | grep -q .; then
+  cp -a "${DATA_HOST_DIR}/videorisk.db"* "${BACKUP_DIR}/db_raw_copy/" 2>/dev/null || true
+fi
+
+# 3. Verify SQLite backup integrity, foreign keys, required 25 tables, and migration version >= 16
+test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
+FK_VIOLATIONS=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;")
+test -z "${FK_VIOLATIONS}"
+SCHEMA_VERSION=$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+test "${SCHEMA_VERSION}" -ge 16
+
+# 4. Archive the ENTIRE uploads directory (videos, thumbnails, proxies/, frames/, ocr_frames/)
+tar -czf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
+chmod 600 "${BACKUP_DIR}/uploads.tar.gz"
+gzip -t "${BACKUP_DIR}/uploads.tar.gz"
+
+# 5. Record backup metadata & non-secret config references
+cat > "${BACKUP_DIR}/manifest.json" <<EOF
+{
+  "backupVersion": "${BACKUP_VERSION}",
+  "createdAtUtc": "${TS}",
+  "environment": "staging",
+  "containerImage": "$(docker inspect -f '{{.Config.Image}}' videorisk-staging 2>/dev/null || echo 'stopped_or_unknown')",
+  "schemaMigrationVersion": ${SCHEMA_VERSION},
+  "envFileReference": "/etc/videorisk/staging.env (stored separately; secrets omitted)",
+  "databaseSource": "${DATA_HOST_DIR}/videorisk.db",
+  "uploadsSource": "${UPLOADS_HOST_DIR}",
+  "includesWalShmColdCopy": $(ls "${BACKUP_DIR}/db_raw_copy"/videorisk.db* >/dev/null 2>&1 && echo "true" || echo "false")
+}
+EOF
+chmod 600 "${BACKUP_DIR}/manifest.json"
+
+# 6. Generate SHA-256 integrity manifest
+(cd "${BACKUP_DIR}" && sha256sum videorisk.db uploads.tar.gz manifest.json > SHA256SUMS && chmod 600 SHA256SUMS)
+```
+
+### B. Staging Rollback & Restore Procedure (Exact Recovery Sequence)
+
+If a Staging release fails readiness, smoke tests, or introduces data/schema issues, execute strictly in this order on the **Cloud Host**:
+
+1. **Quiesce Running Container** (stop all SQLite writes and upload mutations):
    ```bash
    docker stop -t 15 videorisk-staging
    ```
-2. **Capture Pre-Rollback Safety Snapshot** (preserve `/app/data` and `/app/uploads` before touching anything):
+2. **Capture Full Pre-Rollback Safety Snapshot (SQLite `.db`/`.db-wal`/`.db-shm` + entire `uploads/` + manifest)**:
    ```bash
    TS=$(date -u +%Y%m%dT%H%M%SZ)
-   mkdir -p "/var/backups/videorisk-staging/pre_rollback_${TS}"
-   cp -a /var/lib/videorisk-staging/data/videorisk.db* "/var/backups/videorisk-staging/pre_rollback_${TS}/" || true
+   SAFETY_DIR="/var/backups/videorisk-staging/pre_rollback_${TS}"
+   mkdir -p "${SAFETY_DIR}/data"
+   chmod 700 "${SAFETY_DIR}"
+   cp -a /var/lib/videorisk-staging/data/videorisk.db* "${SAFETY_DIR}/data/" 2>/dev/null || true
+   tar -czf "${SAFETY_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
+   (cd "${SAFETY_DIR}" && find data uploads.tar.gz -type f | sort | xargs sha256sum > SHA256SUMS && chmod 600 SHA256SUMS)
    ```
-3. **Determine Path**:
-   - **Code-only rollback (no incompatible DB state)**: Remove failed container (`docker rm videorisk-staging`) and start previous known-good image tag (`videorisk:staging-<previous-sha>`) against the existing volumes (`--replicas 1`).
-   - **State + uploads rollback (if schema/data corruption occurred)**: Restore the pre-deploy paired SQLite snapshot (`.db` verified with `PRAGMA integrity_check` === `ok`, removing stale `.db-wal`/`.db-shm` sidecars only from the replaced DB) and extract matching `uploads.tar.gz` (`chown -R 1000:1000`), per `docs/DEPLOYMENT_AND_HOSTING.md` Section 6B.
-4. **Verify Recovery**: Run Section 7 Liveness, Readiness (`200`), and login/history checks. If Stripe webhooks fired during downtime, replay missed events from Stripe Test Mode Dashboard after readiness is restored.
+3. **Choose Rollback Scope**:
+   - **Code-only rollback (no schema or state corruption)**:
+     Remove the failed container (`docker rm videorisk-staging`) and start the previous known-good image tag (`videorisk:staging-<previous-sha>`) against the existing persistent volumes (single replica), then skip to Step 6.
+   - **Full state + uploads restore (paired DB + `uploads/` recovery)**:
+     Proceed cleanly through Steps 4–6 using a verified `BACKUP_DIR` from Section 10A.
+4. **Verify Target Backup Bundle Before Modifying Host Volumes**:
+   ```bash
+   # Set BACKUP_DIR=/var/backups/videorisk-staging/<chosen_backup_version>
+   (cd "${BACKUP_DIR}" && sha256sum -c SHA256SUMS)
+   test "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA integrity_check;")" = "ok"
+   test -z "$(sqlite3 -readonly "${BACKUP_DIR}/videorisk.db" "PRAGMA foreign_key_check;")"
+   gzip -t "${BACKUP_DIR}/uploads.tar.gz"
+   ```
+5. **Restore Database + Uploads Atomically in Exact Order**:
+   ```bash
+   # a. Remove stale DB and WAL/SHM sidecars belonging ONLY to the replaced DB file
+   rm -f /var/lib/videorisk-staging/data/videorisk.db \
+         /var/lib/videorisk-staging/data/videorisk.db-wal \
+         /var/lib/videorisk-staging/data/videorisk.db-shm
+
+   # b. Restore verified SQLite snapshot
+   cp -p "${BACKUP_DIR}/videorisk.db" /var/lib/videorisk-staging/data/videorisk.db
+   chmod 600 /var/lib/videorisk-staging/data/videorisk.db
+
+   # c. Restore matching uploads directory cleanly (replace corrupted uploads contents with archive)
+   rm -rf /var/lib/videorisk-staging/uploads/*
+   tar -xzf "${BACKUP_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging
+
+   # d. Enforce UID/GID 1000:1000 ownership matching non-root container user
+   chown -R 1000:1000 /var/lib/videorisk-staging/data /var/lib/videorisk-staging/uploads
+   ```
+6. **Start Target Container & Verify Consistency**:
+   ```bash
+   docker rm videorisk-staging || true
+   docker run -d \
+     --name videorisk-staging \
+     --restart unless-stopped \
+     -p 127.0.0.1:3000:3000 \
+     --env-file /etc/videorisk/staging.env \
+     -v /var/lib/videorisk-staging/data:/app/data \
+     -v /var/lib/videorisk-staging/uploads:/app/uploads \
+     videorisk:staging-<previous-sha>
+   ```
+   - Verify Section 9 Liveness (`200`) and Readiness (`200`, `checks.database.status === "healthy"`, `checks.storage.status === "healthy"`).
+   - Verify user login, scan history, credit balance, and playback of restored media via `/api/media/token`.
+   - If Stripe webhooks fired during downtime, replay missed events from Stripe Test Mode Dashboard after readiness returns `200`.
