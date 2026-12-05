@@ -2,8 +2,9 @@
 
 > **Canonical Technical Source:** This document is the **single canonical source** for VideoRisk v2.0 backup creation, integrity verification, synchronized restoration, and failure rollback procedures. `docs/STAGING_DEPLOYMENT_RUNBOOK.md` (Section 10) and `docs/DEPLOYMENT_AND_HOSTING.md` (Section 6) reference these procedures directly rather than maintaining duplicate command sequences.
 >
-> **Honest Reporting Rule:** Isolated offline tests in `tests/backup_rotation_and_recovery_verification.test.ts` validate `SqliteStorageRepository.createBackup`, `restoreBackup`, and `BackupManagerService` logic inside temporary directories only.
-> Full host-volume backup, `uploads/` archive recovery, container restart, and media playback drills on the **Staging Cloud Host** remain **`NOT VERIFIED`** until actually executed against `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` with captured evidence.
+> **Honest Reporting Rule:**
+> - **VERIFIED (Offline / Isolated Temp Directories Only):** Automated SQLite backup/recovery and rotation tests (`tests/backup_rotation_and_recovery_verification.test.ts`), automated uploads archive + manifest + `SHA256SUMS` bundle integration tests, and isolated database-to-uploads parity + tamper-rejection tests (`tests/backup_bundle_integration.test.ts`).
+> - **NOT VERIFIED (Requires Provisioned Cloud Host):** Real Cloud Host backup and restore drills against `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads`, real persistent-volume recovery and `docker restart -t 15` durability, and real authenticated media playback (`/api/media/token` -> `/uploads/...`) after a Cloud restore.
 
 ---
 
@@ -372,21 +373,21 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
 - **Execution:** Run Steps 1–3 and Step 5 of **Section 2A** on the Cloud Host (`docker stop -t 15` -> cold `db_raw_copy` -> `.backup` -> `manifest.json`). Note explicitly that live `sqlite3 .backup` without stopping the container would leave a split-time window against `uploads/` and does **not** satisfy paired DB+uploads consistency.
 - **Expected Result:** Container stops cleanly; `${BACKUP_DIR}/db_raw_copy/` captures cold `.db*` files; `${BACKUP_DIR}/videorisk.db` and `manifest.json` (`quiescedWriter: true`) created with mode `600`.
 - **Evidence Required:** Stopped container confirmation + `ls -la "${BACKUP_DIR}"` output + redacted `manifest.json` contents.
-- **Current Status:** `NOT VERIFIED` (Host drill pending; `SqliteStorageRepository.createBackup` unit test verified offline).
+- **Current Status:** `NOT VERIFIED` (Real Cloud Host drill pending; offline isolated `SqliteStorageRepository.createBackup`, `verifyBackupIntegrity`, and `manifest.json` metadata contract **`VERIFIED`** in `tests/backup_rotation_and_recovery_verification.test.ts` and `tests/backup_bundle_integration.test.ts`).
 
 ### BR-02: Complete Uploads Directory Backup (Within Same Quiesced Window)
 - **Objective:** Verify every file, subdirectory, and hidden entry under `/var/lib/videorisk-staging/uploads` is archived cleanly while the writer container remains stopped from `BR-01`.
 - **Execution:** Run Step 4 of **Section 2A** (`EXPECTED_UPLOADS.sha256` with null-delimited `find -print0 | xargs -0 -r`, `tar -czf uploads.tar.gz`) before restarting the container. Confirm archive listing (`tar -tzf "${BACKUP_DIR}/uploads.tar.gz"`) includes source video (`videorisk_*.mp4`), thumbnail (`thumb_*.jpg`), `proxies/`, `frames/`, `ocr_frames/`, and any hidden dotfiles matching `scans` rows.
 - **Expected Result:** Archive succeeds with exit `0`, mode `600`, and 100% file parity against `EXPECTED_UPLOADS.sha256` with zero concurrent file writes during archiving.
 - **Evidence Required:** File count parity (`tar -tzf` vs `find uploads -type f | wc -l`) and archive size.
-- **Current Status:** `NOT VERIFIED`
+- **Current Status:** `NOT VERIFIED` (Real Cloud Host drill pending; offline isolated `uploads/` `tar.gz` archiving, `EXPECTED_UPLOADS.sha256`, nested directories, and hidden dotfile preservation **`VERIFIED`** in `tests/backup_bundle_integration.test.ts`).
 
 ### BR-03: Backup Integrity & Schema Verification
 - **Objective:** Confirm all integrity, foreign key, archive, 25-table, migration version, and SHA-256 verification checks pass read-only before relying on a backup.
 - **Execution:** Run **Section 2B** on the Cloud Host (`sha256sum -c SHA256SUMS`, `gzip -t`, `tar -tzf >/dev/null`, `PRAGMA integrity_check` === `ok`, `PRAGMA foreign_key_check` empty, `schema_migrations >= 16`, `25` required tables). Note that `SHA256SUMS` passing proves artifact integrity only; pair consistency comes from `BR-01`/`BR-02` quiescence (`quiescedWriter: true`).
 - **Expected Result:** `SHA256SUMS` prints `OK` for every file; SQLite integrity and schema checks pass; archive test exits `0`.
 - **Evidence Required:** Full CLI output of **Section 2B** checks.
-- **Current Status:** `NOT VERIFIED`
+- **Current Status:** `NOT VERIFIED` (Real Cloud Host drill pending; offline SQLite integrity/FK/25-table/migration checks, bundle `SHA256SUMS` + `gzip -t` + `tar -tzf`, and isolated DB-to-uploads parity **`VERIFIED`** in `tests/backup_rotation_and_recovery_verification.test.ts` and `tests/backup_bundle_integration.test.ts`).
 
 ### BR-04: Negative / Corruption & Safety Rejection Checks
 - **Objective:** Verify corrupted, truncated, or schema-incomplete backups fail closed in temporary staging before overwriting live volumes.
@@ -395,8 +396,8 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
   2. Verify `sha256sum -c SHA256SUMS`, `PRAGMA integrity_check`, and `gzip -t` reject the tampered copy with non-zero exit codes (matching Section `2C` Step 2/4 fail-closed abort before activation).
   3. Verify `SqliteStorageRepository.restoreBackup` / `backupManagerService.verifyRecoveryFromBackup` refuses symlinks, non-regular files, missing required tables (`25` core tables), migration `< 16`, and live `videorisk.db` overwrite targets during automated checks.
 - **Expected Result:** Every integrity gate fails closed cleanly; zero mutations occur on live data (Rollback Case 1 leaves active volumes untouched).
-- **Evidence Required:** Non-zero exit codes / explicit rejection error logs from `/tmp` test run (plus offline unit verification in `tests/backup_rotation_and_recovery_verification.test.ts`).
-- **Current Status:** Application unit logic **`PASS`** (offline isolated test); host CLI negative check on Staging backup **`NOT VERIFIED`**.
+- **Evidence Required:** Non-zero exit codes / explicit rejection error logs from `/tmp` test run (plus offline isolated verification in `tests/backup_rotation_and_recovery_verification.test.ts` and `tests/backup_bundle_integration.test.ts`).
+- **Current Status:** `NOT VERIFIED` on Cloud Host (Offline isolated corruption, missing `manifest.json`/`SHA256SUMS`, missing referenced media parity failure, and original-artifact safety **`VERIFIED`** in `tests/backup_rotation_and_recovery_verification.test.ts` and `tests/backup_bundle_integration.test.ts`; host CLI negative check on live Staging backup **`NOT VERIFIED`**).
 
 ### BR-05: Synchronized Atomic Restore & Hidden-File Safety Drill
 - **Objective:** Prove synchronized recovery via temporary-staging verification, same-filesystem atomic DB swap, and hidden-file-safe `uploads/` replacement restores both DB state and `uploads/` cleanly (including a hidden test dotfile inside `uploads/`), and verify Rollback Case 2 if startup fails.
@@ -409,7 +410,7 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
   5. Confirm no stale post-backup marker rows or stray `.drill_marker` hidden files remain, and confirm `SAFETY_DIR` stays intact under `/var/backups/videorisk-staging/`.
 - **Expected Result:** Restored DB + `uploads/` match pre-drill backup checksums (`EXPECTED_UPLOADS.sha256`) 100%; stale WAL pages are NOT replayed; hidden files handled cleanly; previous state was preserved throughout verification.
 - **Evidence Required:** Pre-restore `SAFETY_DIR` `SHA256SUMS`, Section 2C verification output, and post-restore `sha256sum -c EXPECTED_UPLOADS.sha256` output.
-- **Current Status:** `NOT VERIFIED`
+- **Current Status:** `NOT VERIFIED` (Real Cloud Host volume swap, mountpoint non-atomic window, and Rollback Case 2 drill pending; isolated temp-directory SQLite + uploads extraction, hidden dotfile survival, and read-only DB-to-uploads parity **`VERIFIED`** in `tests/backup_bundle_integration.test.ts`).
 
 ### BR-06: Restart, Health & End-to-End Media Persistence Verification
 - **Objective:** Verify VideoRisk starts cleanly on the restored volumes, survives another graceful restart, and serves restored reports and media via authenticated tokens.
@@ -427,13 +428,13 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
 
 ## 4. Recovery Sign-Off & Evidence Log
 
-| Test ID | Scope | Offline Component Status | Live Staging Host Drill Status | Evidence Recorded |
+| Test ID | Scope | Offline Isolated CI Status | Live Cloud Host Drill Status | Evidence Recorded |
 | :--- | :--- | :--- | :--- | :--- |
-| `BR-01` | Quiesced SQLite `.db` + WAL/SHM + `manifest.json` Backup | `SqliteStorageRepository.createBackup` (`VACUUM INTO`, `0600`) verified in unit tests | **`NOT VERIFIED`** | Pending host backup run |
-| `BR-02` | Full `uploads/` Directory Archive (Quiesced Window) | Not applicable (requires live uploads tree) | **`NOT VERIFIED`** | Pending host `tar -tzf` parity |
-| `BR-03` | `SHA256SUMS` + Integrity + FK + Schema `>= 16` (25 tables) | `verifyRecoveryFromBackup` verified in unit tests | **`NOT VERIFIED`** | Pending host verification log |
-| `BR-04` | Tamper / Missing-Table Rejection Before Activation | Corrupted DB & schema fail-closed verified in isolated unit tests | **`NOT VERIFIED`** | Pending host `/tmp` tamper check |
-| `BR-05` | Temp-Staged Atomic DB + Hidden-File-Safe `uploads/` Restore & Rollback | `SqliteStorageRepository.restoreBackup` verified in unit tests | **`NOT VERIFIED`** | Pending host restore drill |
-| `BR-06` | Container Restart & Media Playback | Not applicable (requires running Staging container) | **`NOT VERIFIED`** | Pending post-restore HTTP/media proof |
+| `BR-01` | Quiesced SQLite `.db` + WAL/SHM + `manifest.json` Backup | **`VERIFIED`** (`tests/backup_rotation_and_recovery_verification.test.ts`, `tests/backup_bundle_integration.test.ts`) | **`NOT VERIFIED`** (Real Cloud Host backup pending) | Pending host quiesced backup run |
+| `BR-02` | Full `uploads/` Directory Archive (`proxies/`, `frames/`, `ocr_frames/`, hidden dotfiles) | **`VERIFIED`** (Isolated temp archive + `EXPECTED_UPLOADS.sha256` in `tests/backup_bundle_integration.test.ts`) | **`NOT VERIFIED`** (Real host `uploads/` backup pending) | Pending host `tar -tzf` parity |
+| `BR-03` | `SHA256SUMS` + Integrity + FK + Schema `>= 16` (25 tables) + DB-to-Uploads Parity | **`VERIFIED`** (Isolated bundle precheck + read-only DB-to-uploads parity in `tests/backup_bundle_integration.test.ts`) | **`NOT VERIFIED`** (Real host verification log pending) | Pending host verification log |
+| `BR-04` | Tamper / Missing-Artifact / Missing-Media Rejection Before Activation | **`VERIFIED`** (Isolated DB, archive, manifest, checksum, and parity failure safety tests) | **`NOT VERIFIED`** (Real host `/tmp` tamper check pending) | Pending host `/tmp` tamper check |
+| `BR-05` | Temp-Staged Atomic DB + Hidden-File-Safe `uploads/` Restore & Rollback | **`VERIFIED`** (Isolated temp DB + uploads extraction + hidden dotfile + non-destructive orphan report) | **`NOT VERIFIED`** (Real persistent-volume recovery pending) | Pending host restore drill |
+| `BR-06` | Container Restart & Authenticated Media Playback (`/api/media/token`) | **`NOT VERIFIED`** (Requires live container & HTTP media playback) | **`NOT VERIFIED`** (Real container restart & playback pending) | Pending post-restore HTTP/media proof |
 
-> **Drill Sign-Off Criterion:** Staging backup and restore readiness may only be marked **`VERIFIED`** once `BR-01` through `BR-06` have all passed on the target Staging host and all six evidence rows above are populated with timestamped operator logs.
+> **Drill Sign-Off Criterion:** Staging backup and restore readiness may only be marked **`VERIFIED`** once `BR-01` through `BR-06` have all passed on the target Cloud Staging host (including persistent-volume recovery, `docker restart -t 15`, and authenticated media playback) and all six evidence rows above are populated with timestamped operator logs.

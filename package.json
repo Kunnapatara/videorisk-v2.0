@@ -19,6 +19,7 @@
     "test:phase4-6": "DATABASE_PATH=data/videorisk_test.db tsx tests/phase4_6_gap_closure.test.ts",
     "test:regression": "DATABASE_PATH=data/videorisk_test.db tsx tests/remediation_regression.test.ts",
     "test:visual:cleanup": "DATABASE_PATH=data/videorisk_test.db tsx tests/visual_benchmark_cleanup_regression.test.ts",
+    "test:backup:bundle": "DATABASE_PATH=data/videorisk_test.db tsx tests/backup_bundle_integration.test.ts",
     "test:billing": "DATABASE_PATH=data/videorisk_test.db tsx tests/stripe_origin_and_refund_lifecycle.test.ts",
     "test:security": "DATABASE_PATH=data/videorisk_test.db tsx tests/server_production_predicate.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/security_remediation_group_ab.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/launch_blockers_phase1.test.ts",
     "test:whisper:real": "DATABASE_PATH=data/videorisk_test.db tsx tests/whisper_real_verification.test.ts",
