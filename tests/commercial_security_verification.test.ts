@@ -312,10 +312,15 @@ export async function runCommercialSecurityVerificationTests(): Promise<void> {
     check(!bListScans.some((s: any) => s.id === scanAId), 'Layer 2: Tenant B /scans list never contains Tenant A scans');
 
     // Layer 3: Uploads & Media Token Isolation
-    const bTokenForAFile = await fetch(`${baseUrl}/media/token?fileId=${encodeURIComponent(fileAName)}`, {
-      headers: { Authorization: `Bearer ${tokenB}` },
+    const bTokenForAFile = await fetch(`${baseUrl}/media/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tokenB}`,
+      },
+      body: JSON.stringify({ fileId: fileAName }),
     });
-    check(bTokenForAFile.status === 403 || bTokenForAFile.status === 404, 'Layer 3: Tenant B cannot mint media token for Tenant A file');
+    check(bTokenForAFile.status === 403, 'Layer 3: Tenant B cannot mint media token for Tenant A file (403)');
 
     // Layer 4: Fingerprints Isolation
     const bGetFpA = await fetch(`${baseUrl}/scans/${scanAId}/fingerprints`, {

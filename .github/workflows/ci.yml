@@ -57,7 +57,7 @@ jobs:
       - name: Validate environment and plan configuration
         run: npx tsx scripts/validate-env.ts --mode=ci
 
-      - name: Run Master Verification Suites (Suites 1-32)
+      - name: Run Master Verification Suites (Suites 1-36)
         run: npm test
 
       - name: Run Real-Media Re-scan E2E Verification
@@ -71,6 +71,9 @@ jobs:
 
       - name: Run targeted remediation regression suite (FFmpeg/Tesseract real, Whisper contract mocks)
         run: npm run test:regression
+
+      - name: Run visual benchmark fixture cleanup regression suite
+        run: npm run test:visual:cleanup
 
       - name: Run checkout origin security and Stripe refund lifecycle suite (test HMAC signatures, mocked SDK)
         run: npm run test:billing
@@ -114,20 +117,38 @@ jobs:
             fc-match Sans >/dev/null
           '
 
-      - name: Verify container boot and HTTP liveness endpoint (staging CI smoke check)
+      - name: Verify container boot, liveness, and isolated readiness endpoint (staging CI smoke check; billing remains degraded without real credentials)
         run: |
           docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true
+          CI_TMP_ROOT=$(mktemp -d)
+          mkdir -p "${CI_TMP_ROOT}/data" "${CI_TMP_ROOT}/uploads"
+          chmod 0777 "${CI_TMP_ROOT}/data" "${CI_TMP_ROOT}/uploads"
+          trap 'docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true; rm -rf "${CI_TMP_ROOT}"' EXIT
           docker run -d --name videorisk-ci-smoke \
+            -v "${CI_TMP_ROOT}/data:/app/data" \
+            -v "${CI_TMP_ROOT}/uploads:/app/uploads" \
             -e PORT=3000 \
             -e NODE_ENV=production \
             -e DEPLOYMENT_ENV=staging \
+            -e DATABASE_PATH=/app/data/videorisk.db \
             -e APP_BASE_URL=https://staging.ci.example.com \
             -e PAYMENT_MODE=test \
             -e MEDIA_TOKEN_SECRET=0123456789abcdef0123456789abcdef \
             videorisk:ci-verify
-          trap 'docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 15); do
             if docker exec videorisk-ci-smoke node -e "fetch('http://127.0.0.1:3000/api/health/liveness').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
+              docker exec videorisk-ci-smoke node -e "
+                (async () => {
+                  const r = await fetch('http://127.0.0.1:3000/api/health/readiness');
+                  const body = await r.json();
+                  if (r.status !== 200) throw new Error('Expected 200 readiness, got ' + r.status + ': ' + JSON.stringify(body));
+                  if (body.status !== 'ready' || body.coreReadiness !== 'healthy') throw new Error('Unexpected readiness core state: ' + JSON.stringify(body));
+                  if (body.checks?.database?.status !== 'healthy' || body.checks?.database?.details?.storageMode !== 'file') throw new Error('Unexpected database check: ' + JSON.stringify(body.checks?.database));
+                  if (body.checks?.storage?.status !== 'healthy') throw new Error('Unexpected storage check: ' + JSON.stringify(body.checks?.storage));
+                  if (body.checks?.mediaSecurity?.status !== 'healthy') throw new Error('Unexpected mediaSecurity check: ' + JSON.stringify(body.checks?.mediaSecurity));
+                  if (body.checks?.billing?.status !== 'degraded') throw new Error('Expected degraded billing without Stripe secrets in CI: ' + JSON.stringify(body.checks?.billing));
+                })().catch((e) => { console.error(e); process.exit(1); });
+              "
               exit 0
             fi
             sleep 1

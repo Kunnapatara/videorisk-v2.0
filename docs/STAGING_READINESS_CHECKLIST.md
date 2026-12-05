@@ -2,7 +2,7 @@
 
 > **Offline Preparation Boundary:** This checklist separates **offline codebase/documentation verification** (which can be completed in a build/CI workspace) from **Cloud Provider, real ENV/secrets, Stripe Test Mode, and SMTP verification** (which remain **`NOT VERIFIED`** until executed against provisioned Staging infrastructure).
 >
-> **Reference Baseline:** `Kunnapatara/videorisk-v2.0` (`main` @ `96ee93f755e4a0f115275ca9043c09b0f919b9db`, CI Run #4 — SUCCESS).
+> **Reference Baseline:** `Kunnapatara/videorisk-v2.0` (`main` @ `50c0510d27675b97e7b0d1c5780ab5fabbb3ae78`, GitHub Actions Run #7 — ID `47523634094` — SUCCESS).
 > **Companion Documents:** `docs/STAGING_DEPLOYMENT_RUNBOOK.md`, `docs/DEPLOYMENT_AND_HOSTING.md`, `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`, `docs/BACKUP_RESTORE_TEST_PLAN.md`.
 
 ---

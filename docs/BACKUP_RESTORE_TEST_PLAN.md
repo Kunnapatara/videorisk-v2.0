@@ -21,7 +21,10 @@ VideoRisk v2.0 splits persistent state across two host storage paths:
 ### B. Operating Conditions & Filesystem Assumptions
 - **Execution Host:** Commands run on the **Cloud Host** (`sqlite3`, `tar`, `gzip`, `sha256sum`, `find`, `mountpoint`), **not** inside the slim `runner` container.
 - **Single-Writer Constraint:** Deploy and restore strictly as `replicas: 1` on durable POSIX block storage (never NFS/SMB, which breaks SQLite WAL locking).
-- **Same-Filesystem Atomicity (`rename(2)`):** POSIX `mv` is atomic **only within the same filesystem / mountpoint** and cannot `rename(2)` an active mountpoint directory (`EBUSY`). Before running a restore, verify whether `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` are on a shared host filesystem or separate block-volume mountpoints.
+- **Same-Filesystem Atomicity (`rename(2)`):** POSIX `mv` is atomic **only within the same filesystem / mountpoint** and cannot `rename(2)` an active mountpoint directory (`EBUSY`). Before running a restore, verify whether `/var/lib/videorisk-staging/data` and `/var/lib/videorisk-staging/uploads` are on a shared host filesystem or separate block-volume mountpoints. When `${UPLOADS_HOST_DIR}` is a dedicated mountpoint:
+  - Temporary extraction must be staged inside `${UPLOADS_HOST_DIR}/.uploads_restore_stage_${TS}` (on the same mount so final `mv` does not copy across filesystems).
+  - The mount must have **minimum free space `>=` the uncompressed `uploads` archive footprint (plus >=10% headroom, i.e., `>= 2x` live usage during an in-place replacement)** because live files and staged extracted files temporarily coexist before cutover.
+  - Because `rename(2)` cannot swap a mountpoint root atomically, replacing `${UPLOADS_HOST_DIR}` has a **non-atomic replacement window** after clearing existing entries and before moving staged entries into place; therefore **Rollback Case 2** relies strictly on a verified, intact `${SAFETY_DIR}/uploads.tar.gz` + `${SAFETY_DIR}/SHA256SUMS` outside the mountpoint.
 - **Permissions:** Backup directories use mode `700`; `.db`, `uploads.tar.gz`, `manifest.json`, and `SHA256SUMS` use mode `600` (because SQLite stores `sessions.token` and user data). Runtime host data/upload volumes require UID/GID `1000:1000` (`node`).
 
 ---
@@ -117,6 +120,95 @@ test "${TABLE_COUNT}" -eq 25
 
 > Note: If `sqlite3` CLI is absent on the Cloud Host, run equivalent read-only SQLite checks via host Node 22 (`node:sqlite` `DatabaseSync`), or install `sqlite3` on the host.
 
+#### Read-Only Database-to-`uploads/` Parity Verification (No Mutations)
+
+After extracting `${BACKUP_DIR}/uploads.tar.gz` into a clean verification/staging directory (`UPLOADS_VERIFY_ROOT`, e.g. `${UPLOADS_STAGE_ROOT}/uploads`)—or against a quiesced restored host target—verify cross-store parity **strictly read-only** (zero writes, moves, or deletions to SQLite or `uploads/`):
+
+```bash
+# Strictly READ-ONLY parity check using Node 22 built-in node:sqlite (DatabaseSync, readOnly: true)
+# Pass paths via args: node -e '...' "<db_path>" "<uploads_root_dir>"
+node -e '
+const fs = require("fs");
+const path = require("path");
+const { DatabaseSync } = require("node:sqlite");
+
+const [dbPath, uploadsRoot] = process.argv.slice(1);
+if (!dbPath || !uploadsRoot) {
+  console.error("Usage: <db_path> <uploads_root_dir>");
+  process.exit(2);
+}
+
+const resolvedUploadsRoot = path.resolve(uploadsRoot);
+const db = new DatabaseSync(dbPath, { readOnly: true });
+
+// 1. Collect all non-expired file paths referenced by active uploads and scans rows
+const referencedRelPaths = new Set();
+const mapToUploadsRelative = (rawPath) => {
+  if (!rawPath || typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  const norm = trimmed.replace(/\\\\/g, "/");
+  const idx = norm.lastIndexOf("/uploads/");
+  if (idx !== -1) return norm.slice(idx + "/uploads/".length).replace(/^\/+/, "");
+  if (norm.startsWith("uploads/")) return norm.slice("uploads/".length).replace(/^\/+/, "");
+  return path.basename(norm);
+};
+
+for (const row of db.prepare("SELECT file_path FROM uploads").all()) {
+  const rel = mapToUploadsRelative(row.file_path);
+  if (rel) referencedRelPaths.add(rel);
+}
+
+for (const row of db.prepare("SELECT video_path, thumbnail_path, proxy_path, metadata_json FROM scans").all()) {
+  let mediaExpired = false;
+  try {
+    if (row.metadata_json) mediaExpired = JSON.parse(row.metadata_json)?.mediaExpired === true;
+  } catch {}
+  if (mediaExpired) continue; // Expired media rows intentionally had raw media cleaned by RetentionService
+  for (const col of [row.video_path, row.thumbnail_path, row.proxy_path]) {
+    const rel = mapToUploadsRelative(col);
+    if (rel) referencedRelPaths.add(rel);
+  }
+}
+
+// 2. Walk restored uploads tree read-only (skipping any temporary .uploads_restore_stage_* dir)
+const diskFiles = new Set();
+const walk = (dir) => {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".uploads_restore_stage_")) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(full);
+    else if (entry.isFile() || entry.isSymbolicLink()) {
+      diskFiles.add(path.relative(resolvedUploadsRoot, full).split(path.sep).join("/"));
+    }
+  }
+};
+walk(resolvedUploadsRoot);
+
+// 3. Report missing referenced files vs unreferenced/orphaned files separately (no changes made)
+const missingFromDisk = [...referencedRelPaths].filter((rel) => !diskFiles.has(rel)).sort();
+const orphanedOnDisk = [...diskFiles].filter((rel) => !referencedRelPaths.has(rel)).sort();
+
+console.log(JSON.stringify({
+  dbPath,
+  uploadsRoot: resolvedUploadsRoot,
+  referencedCount: referencedRelPaths.size,
+  diskFileCount: diskFiles.size,
+  missingFromDiskCount: missingFromDisk.length,
+  missingFromDisk,
+  orphanedOnDiskCount: orphanedOnDisk.length,
+  orphanedOnDisk
+}, null, 2));
+
+db.close();
+if (missingFromDisk.length > 0) process.exit(1);
+' "${DB_STAGE}/videorisk.db" "${UPLOADS_STAGE_ROOT}/uploads"
+```
+
+- **Interpretation:**
+  - `missingFromDisk` **must be `0`** (`exit 1` aborts before activation if an active `uploads` or non-expired `scans` row points to a missing file).
+  - `orphanedOnDisk` is reported separately for operator review (for example, static allowlisted demo fixtures or unpurged temporary frame files in `frames/`/`ocr_frames/` prior to retention sweep) without modifying or deleting any file during verification.
+
 ### 2C. Synchronized Atomic Restore Procedure (Temp Stage -> Pre-Activation Verify -> Safe Swap)
 
 Execute strictly in order on the **Cloud Host** during an authorized Staging recovery:
@@ -132,7 +224,7 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
 2. **Verify Target Backup Bundle Before Touching Host Volumes**:
    Run **all checks in Section 2B** against `${BACKUP_DIR}` cleanly before continuing.
 3. **Preserve Previous Working State First (`SAFETY_DIR`)**:
-   Keep the existing database, WAL/SHM sidecars, and full `uploads/` (including hidden files) intact in `${SAFETY_DIR}` until post-restore verification passes:
+   Keep the existing database, WAL/SHM sidecars, and full `uploads/` (including hidden files) intact in `${SAFETY_DIR}` until post-restore verification passes. Explicitly verify source database existence and **never** suppress real `cp` failures (`|| true` is forbidden because disk-full, permission, or I/O errors must abort before any live storage changes occur):
    ```bash
    set -euo pipefail
    TS=$(date -u +%Y%m%dT%H%M%SZ)
@@ -140,9 +232,28 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
    UPLOADS_HOST_DIR="/var/lib/videorisk-staging/uploads"
    SAFETY_DIR="/var/backups/videorisk-staging/pre_restore_${TS}"
 
+   # Verify source DB exists cleanly BEFORE creating/trusting SAFETY_DIR
+   # (If recovering into a brand-new empty volume with zero pre-existing DB, set ALLOW_EMPTY_PRE_RESTORE_DB=true intentionally.)
+   if [ ! -f "${DATA_HOST_DIR}/videorisk.db" ] && [ "${ALLOW_EMPTY_PRE_RESTORE_DB:-false}" != "true" ]; then
+     echo "ERROR: Expected active database missing at ${DATA_HOST_DIR}/videorisk.db; aborting before modifying live volumes." >&2
+     exit 1
+   fi
+   test -d "${UPLOADS_HOST_DIR}"
+
    mkdir -p "${SAFETY_DIR}/data"
    chmod 700 "${SAFETY_DIR}" "${SAFETY_DIR}/data"
-   cp -a "${DATA_HOST_DIR}/videorisk.db"* "${SAFETY_DIR}/data/" 2>/dev/null || true
+
+   if [ -f "${DATA_HOST_DIR}/videorisk.db" ]; then
+     cp -a "${DATA_HOST_DIR}/videorisk.db" "${SAFETY_DIR}/data/videorisk.db"
+     for sidecar in "${DATA_HOST_DIR}/videorisk.db-wal" "${DATA_HOST_DIR}/videorisk.db-shm"; do
+       if [ -e "${sidecar}" ]; then
+         cp -a "${sidecar}" "${SAFETY_DIR}/data/"
+       fi
+     done
+     chmod 600 "${SAFETY_DIR}/data/"*
+     test -f "${SAFETY_DIR}/data/videorisk.db"
+   fi
+
    tar -czf "${SAFETY_DIR}/uploads.tar.gz" -C /var/lib/videorisk-staging uploads
    chmod 600 "${SAFETY_DIR}/uploads.tar.gz"
    gzip -t "${SAFETY_DIR}/uploads.tar.gz"
@@ -150,7 +261,10 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
    ```
 4. **Restore Into Same-Filesystem Temporary Locations & Verify Before Activation**:
    - Stage the DB on the **same filesystem** as `${DATA_HOST_DIR}/videorisk.db` so final activation uses an atomic POSIX `rename(2)`.
-   - Stage `uploads/` into a clean temporary directory on the **same filesystem** as `${UPLOADS_HOST_DIR}` (`! mountpoint -q` uses `/var/lib/videorisk-staging/.uploads_restore_stage_${TS}`; if `${UPLOADS_HOST_DIR}` is an independent block-volume mountpoint, stage inside `${UPLOADS_HOST_DIR}/.uploads_restore_stage_${TS}` so moving entries stays on the same filesystem):
+   - Stage `uploads/` into a clean temporary directory on the **same filesystem** as `${UPLOADS_HOST_DIR}`:
+     - When `${UPLOADS_HOST_DIR}` is **not** a dedicated mountpoint (`! mountpoint -q`), stage outside `${UPLOADS_HOST_DIR}` at `/var/lib/videorisk-staging/.uploads_restore_stage_${TS}`.
+     - When `${UPLOADS_HOST_DIR}` **is** a dedicated block-volume mountpoint (`mountpoint -q`), stage inside `${UPLOADS_HOST_DIR}/.uploads_restore_stage_${TS}` so final moves stay on the same filesystem. Check free space on `${UPLOADS_HOST_DIR}` beforehand so available space satisfies **`>=` uncompressed archive size + 10% headroom** (effectively **`>= 2x` live uploads usage** while live files and staged files coexist prior to Step 5c).
+   - Run the Section 2B SQLite integrity checks AND the **Section 2B Read-Only Database-to-`uploads/` Parity Verification** against `${DB_STAGE}/videorisk.db` and `${UPLOADS_STAGE_ROOT}/uploads` before touching live volumes.
    ```bash
    set -euo pipefail
    # a. Stage & verify SQLite DB inside DATA_HOST_DIR (same filesystem as live videorisk.db)
@@ -169,6 +283,13 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
    if mountpoint -q "${UPLOADS_HOST_DIR}"; then
      UPLOADS_IS_MOUNTPOINT=true
      UPLOADS_STAGE_ROOT="${UPLOADS_HOST_DIR}/.uploads_restore_stage_${TS}"
+     ARCHIVE_UNCOMPRESSED_KB=$(gzip -l "${BACKUP_DIR}/uploads.tar.gz" | awk 'NR==2 {printf "%.0f", ($2 + 1023) / 1024}')
+     UPLOADS_AVAIL_KB=$(df -Pk "${UPLOADS_HOST_DIR}" | awk 'NR==2 {print $4}')
+     REQUIRED_KB=$(( ARCHIVE_UNCOMPRESSED_KB + (ARCHIVE_UNCOMPRESSED_KB / 10) + 1024 ))
+     if [ "${UPLOADS_AVAIL_KB}" -lt "${REQUIRED_KB}" ]; then
+       echo "ERROR: Insufficient free space on dedicated uploads mount (${UPLOADS_AVAIL_KB} KB available < ${REQUIRED_KB} KB required for coexisting live + staged uploads)." >&2
+       exit 1
+     fi
    else
      UPLOADS_IS_MOUNTPOINT=false
      UPLOADS_STAGE_ROOT="/var/lib/videorisk-staging/.uploads_restore_stage_${TS}"
@@ -181,8 +302,11 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
      (cd "${UPLOADS_STAGE_ROOT}" && sha256sum -c "${BACKUP_DIR}/EXPECTED_UPLOADS.sha256")
    fi
    chown -R 1000:1000 "${UPLOADS_STAGE_ROOT}/uploads"
+
+   # c. Run Section 2B Read-Only DB-to-uploads Parity Verification against ${DB_STAGE}/videorisk.db and ${UPLOADS_STAGE_ROOT}/uploads before Step 5!
    ```
 5. **Activate Verified Database & Uploads (Atomic Same-FS DB Swap + Hidden-File-Safe Uploads Replacement)**:
+   > **Dedicated Mount Non-Atomic Window:** On a dedicated mountpoint (`UPLOADS_IS_MOUNTPOINT=true`), Step 5c deletes live entries (`find ... -exec rm -rf -- {} +`) **before** moving staged entries into `${UPLOADS_HOST_DIR}`, because POSIX `rename(2)` cannot swap a mountpoint root. Throughout this window, live data is no longer in `.uploads_prev_${TS}`—keep `${SAFETY_DIR}/uploads.tar.gz` and `${SAFETY_DIR}/SHA256SUMS` intact off-mount for **Rollback Case 2**.
    ```bash
    set -euo pipefail
    # a. Quarantine previous DB + -wal/-shm sidecars inside same volume BEFORE activating staged DB
@@ -205,7 +329,7 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
      mv "${UPLOADS_STAGE_ROOT}/uploads" "${UPLOADS_HOST_DIR}"
      rmdir "${UPLOADS_STAGE_ROOT}"
    else
-     # Dedicated mountpoint (rename(2) on mountpoint fails EBUSY; previous state is verified in SAFETY_DIR):
+     # Dedicated mountpoint (non-atomic window between clear and move; recovery relies on verified SAFETY_DIR/uploads.tar.gz):
      # Remove all entries including hidden dotfiles except our temporary stage dir, then move all staged entries (including hidden files) in.
      find "${UPLOADS_HOST_DIR}" -mindepth 1 -maxdepth 1 ! -name ".uploads_restore_stage_${TS}" -exec rm -rf -- {} +
      find "${UPLOADS_STAGE_ROOT}/uploads" -mindepth 1 -maxdepth 1 -exec mv -t "${UPLOADS_HOST_DIR}" -- {} +
@@ -235,8 +359,8 @@ Execute strictly in order on the **Cloud Host** during an authorized Staging rec
      - Otherwise, verify `${SAFETY_DIR}/SHA256SUMS` (`sha256sum -c`), stage `${SAFETY_DIR}/data/videorisk.db` via a temporary same-FS directory + atomic `mv` (and copy matching cold `-wal`/`-shm` sidecars from `${SAFETY_DIR}/data/` **only** as an exact set if cold-copied together, never mixing WAL/SHM across snapshots).
   4. **Restore previous `uploads/` state:**
      - If `/var/lib/videorisk-staging/.uploads_prev_${TS}` exists (non-mountpoint swap): move broken `uploads` aside cleanly and `mv "/var/lib/videorisk-staging/.uploads_prev_${TS}" "${UPLOADS_HOST_DIR}"`.
-     - Otherwise extract `${SAFETY_DIR}/uploads.tar.gz` into a temporary stage directory, clear broken `uploads/` entries using `find "${UPLOADS_HOST_DIR}" -mindepth 1 -maxdepth 1 ! -name '.uploads_restore_stage_*' -exec rm -rf -- {} +`, and move restored entries (including hidden dotfiles) via `find ... -exec mv -t "${UPLOADS_HOST_DIR}" -- {} +`.
-  5. Enforce `chown -R 1000:1000 "${DATA_HOST_DIR}" "${UPLOADS_HOST_DIR}"`, start the previous known-good image tag (`videorisk:staging-<previous-sha>`), confirm `/api/health/readiness` returns `200`, and replay any missed Stripe Test Mode webhooks from Stripe Dashboard.
+     - Otherwise (mandatory for dedicated mountpoints where Step 5c cleared live entries non-atomically): first verify `(cd "${SAFETY_DIR}" && sha256sum -c SHA256SUMS)` and `gzip -t "${SAFETY_DIR}/uploads.tar.gz"`, clear partial/failed entries using `find "${UPLOADS_HOST_DIR}" -mindepth 1 -maxdepth 1 ! -name '.uploads_restore_stage_*' -exec rm -rf -- {} +`, stage/extract `${SAFETY_DIR}/uploads.tar.gz` (confirming sufficient free space on the mountpoint for temporary stage + restored tree if staging inside `${UPLOADS_HOST_DIR}`, or clear first after `sha256sum -c` + `gzip -t` pass before extracting directly into `${UPLOADS_HOST_DIR}` if mount space is tight), and restore permissions cleanly.
+  5. Enforce `chown -R 1000:1000 "${DATA_HOST_DIR}" "${UPLOADS_HOST_DIR}"`, verify DB-to-uploads parity read-only, start the previous known-good image tag (`videorisk:staging-<previous-sha>`), confirm `/api/health/readiness` returns `200`, and replay any missed Stripe Test Mode webhooks from Stripe Dashboard.
 
 ---
 

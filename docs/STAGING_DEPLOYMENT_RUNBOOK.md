@@ -1,6 +1,6 @@
 # VideoRisk v2.0 — Staging Deployment Runbook
 
-> **Baseline Reference:** Prepared from repository `Kunnapatara/videorisk-v2.0` (`main` @ `96ee93f755e4a0f115275ca9043c09b0f919b9db`, GitHub Actions CI Run #4 — SUCCESS).
+> **Baseline Reference:** Prepared from repository `Kunnapatara/videorisk-v2.0` (`main` @ `50c0510d27675b97e7b0d1c5780ab5fabbb3ae78`, GitHub Actions Run #7 — ID `47523634094` — SUCCESS).
 > **Deployment Boundary Notice:** Preparing this runbook, `.env.example`, and local builds does NOT deploy VideoRisk to Staging. Never report Staging as deployed or verified until the application is actually running on the target Staging host and passes every smoke test below.
 > **Related Staging Plans:** `docs/STAGING_READINESS_CHECKLIST.md`, `docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`, `docs/BACKUP_RESTORE_TEST_PLAN.md`.
 

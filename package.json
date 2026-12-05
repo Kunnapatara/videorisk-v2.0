@@ -18,6 +18,7 @@
     "test": "DATABASE_PATH=data/videorisk_test.db tsx tests/runAllTests.ts",
     "test:phase4-6": "DATABASE_PATH=data/videorisk_test.db tsx tests/phase4_6_gap_closure.test.ts",
     "test:regression": "DATABASE_PATH=data/videorisk_test.db tsx tests/remediation_regression.test.ts",
+    "test:visual:cleanup": "DATABASE_PATH=data/videorisk_test.db tsx tests/visual_benchmark_cleanup_regression.test.ts",
     "test:billing": "DATABASE_PATH=data/videorisk_test.db tsx tests/stripe_origin_and_refund_lifecycle.test.ts",
     "test:security": "DATABASE_PATH=data/videorisk_test.db tsx tests/server_production_predicate.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/security_remediation_group_ab.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/launch_blockers_phase1.test.ts",
     "test:whisper:real": "DATABASE_PATH=data/videorisk_test.db tsx tests/whisper_real_verification.test.ts",
@@ -25,7 +26,7 @@
     "test:stripe:harness": "DATABASE_PATH=data/videorisk_test.db tsx tests/stripe_test_mode_e2e_harness.test.ts",
     "verify:whisper:prod": "tsx scripts/verify-whisper-prod.ts",
     "verify:stripe:e2e": "tsx scripts/verify-stripe-test-mode-e2e.ts",
-    "test:all": "DATABASE_PATH=data/videorisk_test.db tsx tests/runAllTests.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/phase4_6_gap_closure.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/remediation_regression.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/stripe_origin_and_refund_lifecycle.test.ts",
+    "test:all": "DATABASE_PATH=data/videorisk_test.db tsx tests/runAllTests.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/phase4_6_gap_closure.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/remediation_regression.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/visual_benchmark_cleanup_regression.test.ts && DATABASE_PATH=data/videorisk_test.db tsx tests/stripe_origin_and_refund_lifecycle.test.ts",
     "validate:env": "tsx scripts/validate-env.ts"
   },
   "dependencies": {
