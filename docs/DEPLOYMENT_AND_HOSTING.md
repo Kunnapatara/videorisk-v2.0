@@ -1,6 +1,8 @@
 # VideoRisk v2.0 — Deployment, Operations, Backup & Commercial Release Guide
 
 > **Deployment Boundary Notice:** This guide documents how to build, configure, operate, back up, and verify VideoRisk v2.0 on a single Node 22 host or Docker container. Executing builds, automated tests, or local startup checks in a development/build environment does NOT claim or verify deployment to an external cloud hosting platform unless explicitly provisioned and tested there.
+>
+> **Staging Runbook:** For step-by-step Staging setup (single-replica rollout, `/app/data` & `/app/uploads` mounts, HTTPS reverse proxy headers, smoke tests, and rollback), see `docs/STAGING_DEPLOYMENT_RUNBOOK.md`.
 
 ---
 
