@@ -21,8 +21,8 @@
 - **DigitalOcean Host & Storage Provisioning:** [`docs/DIGITALOCEAN_STAGING_PROVISIONING_PREPARATION.md`](./DIGITALOCEAN_STAGING_PROVISIONING_PREPARATION.md)
 - **Docker Container, Proxy & Smoke Deployment:** [`docs/STAGING_DEPLOYMENT_RUNBOOK.md`](./STAGING_DEPLOYMENT_RUNBOOK.md)
 - **Staging Sign-Off Gates:** [`docs/STAGING_READINESS_CHECKLIST.md`](./STAGING_READINESS_CHECKLIST.md)
-- **Stripe Test Mode Execution & Harness:** [`docs/STRIPE_TEST_MODE_RUNBOOK.md`](./docs/STRIPE_TEST_MODE_RUNBOOK.md)
-- **External Stripe & SMTP Test Cases (`ST-*`, `SL-*`, `EM-*`, `FR-*`):** [`docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`](./docs/EXTERNAL_INTEGRATION_TEST_PLAN.md)
+- **Stripe Test Mode Execution & Harness:** [`docs/STRIPE_TEST_MODE_RUNBOOK.md`](./STRIPE_TEST_MODE_RUNBOOK.md)
+- **External Stripe & SMTP Test Cases (`ST-*`, `SL-*`, `EM-*`, `FR-*`):** [`docs/EXTERNAL_INTEGRATION_TEST_PLAN.md`](./EXTERNAL_INTEGRATION_TEST_PLAN.md)
 - **Coordinated Backup & Atomic Restore (`BR-01`–`BR-06`):** [`docs/BACKUP_RESTORE_TEST_PLAN.md`](./BACKUP_RESTORE_TEST_PLAN.md)
 
 ---
