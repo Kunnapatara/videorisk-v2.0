@@ -123,19 +123,22 @@ jobs:
             fc-match Sans >/dev/null
           '
 
-      - name: Verify container boot, liveness, and isolated readiness endpoint (staging CI smoke check; billing remains degraded without real credentials)
+      - name: Verify container boot, liveness, isolated readiness, and 1000:1000 0750 storage permissions (staging CI smoke check; billing remains degraded without real credentials)
         run: |
           docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true
           CI_TMP_ROOT=$(mktemp -d)
+          chmod 0755 "${CI_TMP_ROOT}"
           mkdir -p "${CI_TMP_ROOT}/data" "${CI_TMP_ROOT}/uploads"
-          chmod 0777 "${CI_TMP_ROOT}/data" "${CI_TMP_ROOT}/uploads"
-          trap 'docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true; rm -rf "${CI_TMP_ROOT}"' EXIT
+          sudo chown -R 1000:1000 "${CI_TMP_ROOT}/data" "${CI_TMP_ROOT}/uploads"
+          sudo chmod 0750 "${CI_TMP_ROOT}/data" "${CI_TMP_ROOT}/uploads"
+          trap 'docker rm -f videorisk-ci-smoke >/dev/null 2>&1 || true; sudo rm -rf "${CI_TMP_ROOT}"' EXIT
           docker run -d --name videorisk-ci-smoke \
             -v "${CI_TMP_ROOT}/data:/app/data" \
             -v "${CI_TMP_ROOT}/uploads:/app/uploads" \
             -e PORT=3000 \
             -e NODE_ENV=production \
             -e DEPLOYMENT_ENV=staging \
+            -e TRUST_PROXY=1 \
             -e DATABASE_PATH=/app/data/videorisk.db \
             -e APP_BASE_URL=https://staging.ci.example.com \
             -e PAYMENT_MODE=test \
@@ -143,6 +146,24 @@ jobs:
             videorisk:ci-verify
           for i in $(seq 1 15); do
             if docker exec videorisk-ci-smoke node -e "fetch('http://127.0.0.1:3000/api/health/liveness').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
+              docker exec videorisk-ci-smoke sh -lc '
+                test "$(id -u):$(id -g)" = "1000:1000" &&
+                test "$(stat -c "%u:%g:%a" /app/data)" = "1000:1000:750" &&
+                test "$(stat -c "%u:%g:%a" /app/uploads)" = "1000:1000:750" &&
+                touch /app/uploads/.ci_node_probe &&
+                rm -f /app/uploads/.ci_node_probe
+              '
+              docker exec -u 65534:65534 videorisk-ci-smoke sh -lc '
+                if ls /app/data >/dev/null 2>&1 || ls /app/uploads >/dev/null 2>&1; then
+                  echo "ERROR: Unrelated non-root user 65534 unexpectedly listed 0750 storage" >&2
+                  exit 1
+                fi
+                if touch /app/data/.ci_unpriv_probe 2>/dev/null || touch /app/uploads/.ci_unpriv_probe 2>/dev/null; then
+                  echo "ERROR: Unrelated non-root user 65534 unexpectedly wrote to 0750 storage" >&2
+                  exit 1
+                fi
+                exit 0
+              '
               docker exec videorisk-ci-smoke node -e "
                 (async () => {
                   const r = await fetch('http://127.0.0.1:3000/api/health/readiness');

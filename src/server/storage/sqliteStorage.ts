@@ -143,6 +143,8 @@ export class SqliteStorageRepository implements IStorageRepository {
   public dbPath: string;
   private env: NodeJS.ProcessEnv;
   private txQueue: Promise<void> = Promise.resolve();
+  private closePromise: Promise<void> | null = null;
+  private isClosed = false;
   private static asyncLocalStorage = new AsyncLocalStorage<{ depth: number }>();
 
   constructor(customPath?: string, env: NodeJS.ProcessEnv = process.env) {
@@ -1378,11 +1380,44 @@ export class SqliteStorageRepository implements IStorageRepository {
   }
 
   public async close(): Promise<void> {
-    try {
-      this.db.close();
-    } catch {
-      // Ignored if already closed
+    if (this.closePromise) {
+      return this.closePromise;
     }
+
+    this.closePromise = (async () => {
+      try {
+        await Promise.race([
+          this.txQueue.catch(() => {}),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 2000);
+            if (timer.unref) timer.unref();
+          }),
+        ]);
+      } catch {
+        // Proceed to checkpoint/close safely
+      }
+
+      if (this.isClosed) {
+        return;
+      }
+      this.isClosed = true;
+
+      try {
+        if (this.dbPath !== ':memory:') {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        }
+      } catch (err: any) {
+        console.warn('[SqliteStorage] WAL checkpoint during close failed:', err?.message || err);
+      }
+
+      try {
+        this.db.close();
+      } catch {
+        // Ignored if already closed
+      }
+    })();
+
+    return this.closePromise;
   }
 
   // -------------------------------------------------------------

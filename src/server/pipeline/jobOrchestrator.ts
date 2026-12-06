@@ -48,8 +48,10 @@ export interface JobOrchestratorPipelineDeps {
 
 export class JobOrchestrator {
   private activeJobs = new Set<string>();
+  private activeExecutions = new Set<Promise<void>>();
   private workerId = `worker_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
   private isWorkerRunning = false;
+  private isShuttingDown = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private staleRecoveryTimer: NodeJS.Timeout | null = null;
   private maxConcurrentJobs = 2;
@@ -85,6 +87,7 @@ export class JobOrchestrator {
 
   public startWorker(): void {
     if (this.isWorkerRunning) return;
+    this.isShuttingDown = false;
     this.isWorkerRunning = true;
 
     // Periodic job queue polling
@@ -117,37 +120,95 @@ export class JobOrchestrator {
     }
   }
 
+  public beginShutdown(): void {
+    this.isShuttingDown = true;
+    this.stopWorker();
+  }
+
+  public isShutdownRequested(): boolean {
+    return this.isShuttingDown;
+  }
+
+  public getActiveJobCount(): number {
+    return Math.max(this.currentRunningCount, this.activeExecutions.size);
+  }
+
+  public async drainActiveJobs(timeoutMs: number = 8000): Promise<{ drained: boolean; remainingJobs: number }> {
+    this.beginShutdown();
+
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.activeExecutions.size > 0 || this.currentRunningCount > 0) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return {
+          drained: false,
+          remainingJobs: this.getActiveJobCount(),
+        };
+      }
+
+      const pending = Array.from(this.activeExecutions);
+      if (pending.length === 0) {
+        await this.sleep(Math.min(25, remainingMs));
+        continue;
+      }
+
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remainingMs);
+          if (timer.unref) timer.unref();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+
+    return { drained: true, remainingJobs: 0 };
+  }
+
   /**
    * Wakes worker to process scan.
    * createScan() is the authoritative durable queue-job creator.
    * If the job was not already enqueued, enqueues it idempotently.
    */
   public startJob(scanId: string): void {
+    if (this.isShuttingDown) {
+      console.warn(`[JobOrchestrator] Skipping startJob(${scanId}) because worker shutdown is in progress.`);
+      return;
+    }
     this.storageRepo.queue.getJobByScanId(scanId).then(existing => {
+      if (this.isShuttingDown) return;
       if (existing) {
         this.triggerPoll();
       } else {
         this.storageRepo.queue.enqueueJob(scanId).then(() => {
-          this.triggerPoll();
+          if (!this.isShuttingDown) {
+            this.triggerPoll();
+          }
         }).catch(err => {
           console.error(`[JobOrchestrator] Failed to enqueue fallback job ${scanId}:`, err);
         });
       }
     }).catch(() => {
-      this.triggerPoll();
+      if (!this.isShuttingDown) {
+        this.triggerPoll();
+      }
     });
   }
 
   public triggerPoll(): void {
+    if (!this.isWorkerRunning || this.isShuttingDown) {
+      return;
+    }
     setImmediate(() => this.pollQueue());
   }
 
   private async pollQueue(): Promise<void> {
-    if (!this.isWorkerRunning) {
+    if (!this.isWorkerRunning || this.isShuttingDown) {
       return;
     }
 
-    while (this.isWorkerRunning && this.currentRunningCount < this.maxConcurrentJobs) {
+    while (this.isWorkerRunning && !this.isShuttingDown && this.currentRunningCount < this.maxConcurrentJobs) {
       try {
         const job = await this.storageRepo.queue.claimNextJob(this.workerId, 60000);
         if (!job) break;
@@ -155,16 +216,20 @@ export class JobOrchestrator {
         this.currentRunningCount++;
         this.activeJobs.add(job.scanId);
 
-        this.executeJob(job)
+        const execPromise = this.executeJob(job)
           .catch(err => {
             console.error(`[JobOrchestrator] Unhandled error executing job ${job.id}:`, err);
           })
           .finally(() => {
             this.currentRunningCount--;
             this.activeJobs.delete(job.scanId);
-            // Check if more jobs are waiting
+            // Check if more jobs are waiting (no-op if worker stopped or shutting down)
             this.triggerPoll();
           });
+        this.activeExecutions.add(execPromise);
+        execPromise.finally(() => {
+          this.activeExecutions.delete(execPromise);
+        });
       } catch (err) {
         console.warn('[JobOrchestrator] Queue polling error:', err);
         break;

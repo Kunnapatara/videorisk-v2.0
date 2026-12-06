@@ -174,6 +174,10 @@ async function main() {
     const { runBackupRotationAndRecoveryVerificationTests } = await import('./backup_rotation_and_recovery_verification.test');
     await runBackupRotationAndRecoveryVerificationTests();
 
+    // Run Suite 37: Graceful Shutdown, Worker Drain & SQLite WAL Checkpoint Close
+    const { runGracefulShutdownLifecycleTests } = await import('./graceful_shutdown_lifecycle.test');
+    await runGracefulShutdownLifecycleTests();
+
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log(`\n🎉 ALL AUTOMATED VERIFICATION SUITES COMPLETED SUCCESSFULLY in ${elapsed}s!`);
     process.exit(0);

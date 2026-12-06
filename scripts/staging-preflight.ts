@@ -17,6 +17,7 @@ import path from 'node:path';
 import {
   resolveEnvironmentSecurity,
   validateMediaTokenSecret,
+  validateTrustProxyValue,
 } from '../src/server/config/environment';
 import { canonicalizeDatabaseTarget } from '../src/server/storage/testIsolation';
 import {
@@ -45,6 +46,8 @@ export interface StagingPreflightOptions {
     databasePath?: string;
     expectedUid?: number;
     expectedUidError?: string;
+    expectedGid?: number;
+    expectedGidError?: string;
     requireDirectories?: boolean;
     runTempWriteProbe?: boolean;
   };
@@ -55,6 +58,7 @@ export interface StorageVerificationSummary {
   dataDirProvided: boolean;
   uploadsDirProvided: boolean;
   expectedUid: number | null;
+  expectedGid: number | null;
   dataDirVerified: boolean;
   uploadsDirVerified: boolean;
 }
@@ -77,6 +81,7 @@ export const REQUIRED_STAGING_ENV_VARS = [
   'DEPLOYMENT_ENV',
   'PORT',
   'APP_BASE_URL',
+  'TRUST_PROXY',
   'MEDIA_TOKEN_SECRET',
   'PAYMENT_PROVIDER',
   'PAYMENT_MODE',
@@ -191,11 +196,14 @@ function readTextSafe(filePath: string): string | null {
   }
 }
 
+const ALLOWED_STAGING_STORAGE_MODES = new Set<number>([0o750, 0o700]);
+
 function checkDirectorySafety(
   dirPath: string,
   label: string,
   findings: PreflightFinding[],
   expectedUid?: number,
+  expectedGid?: number,
   options: { requireAbsolute?: boolean } = {}
 ): boolean {
   const trimmed = dirPath.trim();
@@ -262,15 +270,19 @@ function checkDirectorySafety(
     return false;
   }
 
+  const fullPermBits = lstat.mode & 0o7777;
   const permBits = lstat.mode & 0o777;
+  const modeOctal = `0${fullPermBits.toString(8).padStart(3, '0')}`;
+  let failed = false;
+
   if ((permBits & 0o002) !== 0) {
     findings.push({
       category: 'B_STORAGE',
       status: 'FAIL',
       code: 'STORAGE_WORLD_WRITABLE',
-      message: `${label} permissions (0${permBits.toString(8)}) are world-writable; expected 0750 or 0700.`,
+      message: `${label} permissions (${modeOctal}) are world-writable; expected strictly 0750 or 0700.`,
     });
-    return false;
+    failed = true;
   }
 
   if (typeof expectedUid === 'number' && typeof lstat.uid === 'number' && lstat.uid !== expectedUid) {
@@ -280,7 +292,17 @@ function checkDirectorySafety(
       code: 'STORAGE_UID_MISMATCH',
       message: `${label} owner UID (${lstat.uid}) does not match expected UID ${expectedUid}.`,
     });
-    return false;
+    failed = true;
+  }
+
+  if (typeof expectedGid === 'number' && typeof lstat.gid === 'number' && lstat.gid !== expectedGid) {
+    findings.push({
+      category: 'B_STORAGE',
+      status: 'FAIL',
+      code: 'STORAGE_GID_MISMATCH',
+      message: `${label} group GID (${lstat.gid}) does not match expected GID ${expectedGid}.`,
+    });
+    failed = true;
   }
 
   if ((permBits & 0o700) !== 0o700) {
@@ -288,28 +310,59 @@ function checkDirectorySafety(
       category: 'B_STORAGE',
       status: 'FAIL',
       code: 'STORAGE_OWNER_NOT_RWX',
-      message: `${label} owner permissions (0${permBits.toString(8)}) must include read/write/execute (e.g. 0750 or 0700).`,
+      message: `${label} owner permissions (${modeOctal}) must include read/write/execute (strictly 0750 or 0700).`,
     });
-    return false;
-  }
-
-  try {
-    fs.accessSync(trimmed, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
-  } catch {
+    failed = true;
+  } else if (!ALLOWED_STAGING_STORAGE_MODES.has(fullPermBits) && (permBits & 0o002) === 0) {
     findings.push({
       category: 'B_STORAGE',
       status: 'FAIL',
-      code: 'STORAGE_NOT_WRITABLE',
-      message: `${label} lacks read/write/execute permissions.`,
+      code: 'STORAGE_UNSAFE_PERMISSIONS',
+      message: `${label} permissions (${modeOctal}) violate strict storage policy; expected strictly 0750 or 0700 (rejecting world access, group-write, and unintended permission bits).`,
     });
+    failed = true;
+  }
+
+  if (failed) {
     return false;
+  }
+
+  const runningUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (runningUid === 0) {
+    // Running as root bypasses POSIX DAC checks in fs.accessSync() (even 0000 directories appear RWX).
+    // Enforce explicit lstat uid/gid/mode above instead of trusting fs.accessSync() as root.
+    findings.push({
+      category: 'B_STORAGE',
+      status: 'INFO',
+      code: 'STORAGE_ROOT_DAC_BYPASS_AVOIDED',
+      message: `${label} (${trimmed}) verified via explicit POSIX lstat metadata (uid=${lstat.uid}, gid=${lstat.gid}, mode=${modeOctal}) under root execution without relying on fs.accessSync().`,
+    });
+  } else if (typeof expectedUid === 'number' && runningUid !== undefined && runningUid !== expectedUid) {
+    findings.push({
+      category: 'B_STORAGE',
+      status: 'INFO',
+      code: 'STORAGE_POSIX_MODE_VERIFIED_FOR_TARGET_UID',
+      message: `${label} (${trimmed}) verified via explicit POSIX metadata (uid=${lstat.uid}, gid=${lstat.gid}, mode=${modeOctal}) for target UID ${expectedUid} while running as UID ${runningUid}.`,
+    });
+  } else {
+    try {
+      fs.accessSync(trimmed, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    } catch {
+      findings.push({
+        category: 'B_STORAGE',
+        status: 'FAIL',
+        code: 'STORAGE_NOT_WRITABLE',
+        message: `${label} lacks read/write/execute permissions.`,
+      });
+      return false;
+    }
   }
 
   findings.push({
     category: 'B_STORAGE',
     status: 'PASS',
     code: 'STORAGE_DIR_SAFE',
-    message: `${label} (${trimmed}) is a verified non-symlink directory (mode 0${permBits.toString(8)}, uid ${lstat.uid}).`,
+    message: `${label} (${trimmed}) is a verified non-symlink directory (mode ${modeOctal}, uid ${lstat.uid}, gid ${lstat.gid}).`,
   });
   return true;
 }
@@ -486,6 +539,17 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
         message: "PAYMENT_PROVIDER must be 'stripe' in Staging.",
       });
     }
+    const trustProxyCheck = validateTrustProxyValue(env.TRUST_PROXY);
+    if (trustProxyCheck.valid && trustProxyCheck.mode === 'disabled') {
+      pushFinding({
+        category: 'A_ENV',
+        status: 'FAIL',
+        code: 'STAGING_TRUST_PROXY_REQUIRED',
+        variable: 'TRUST_PROXY',
+        message:
+          "Staging requires an explicit trusted-proxy configuration (e.g. TRUST_PROXY='1', 'loopback', or trusted proxy CIDR); unset, empty, or 'false' values are rejected.",
+      });
+    }
   } else {
     // Offline mode: verify Staging vs Production guard logic without requiring real secrets
     const prodCrossCheck = validateBillingConfiguration(
@@ -500,22 +564,43 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
       },
       { strictOrigin: true }
     );
+    const missingTrustProxyCheck = validateBillingConfiguration(
+      'staging',
+      {
+        NODE_ENV: 'production',
+        DEPLOYMENT_ENV: 'staging',
+        PAYMENT_PROVIDER: 'stripe',
+        PAYMENT_MODE: 'test',
+        STRIPE_SECRET_KEY: 'sk_test_offline_guard_probe_only',
+        STRIPE_WEBHOOK_SECRET: 'whsec_offlineGuardProbe123456',
+        APP_BASE_URL: 'https://staging.example.org',
+        MEDIA_TOKEN_SECRET: '0123456789abcdef0123456789abcdef',
+        TRUST_PROXY: 'false',
+      },
+      { strictOrigin: true }
+    );
     const mediaPlaceholderCheck = validateMediaTokenSecret('placeholder_replace_me_32_plus_char_secret', true);
     const examplePlaceholderRejected =
       detectPlaceholderValue('replace_with_32_plus_char_random_hex_secret') !== null;
-    if (!prodCrossCheck.valid && !mediaPlaceholderCheck.valid && examplePlaceholderRejected) {
+    if (
+      !prodCrossCheck.valid &&
+      !missingTrustProxyCheck.valid &&
+      missingTrustProxyCheck.issues.some((i) => i.type === 'ERROR' && i.variable === 'TRUST_PROXY') &&
+      !mediaPlaceholderCheck.valid &&
+      examplePlaceholderRejected
+    ) {
       pushFinding({
         category: 'A_ENV',
         status: 'PASS',
         code: 'ENV_TIER_SEPARATION_OFFLINE_VERIFIED',
-        message: 'Staging vs Production guard rules and placeholder rejection verified offline without real credentials.',
+        message: 'Staging vs Production guard rules, required TRUST_PROXY enforcement, and placeholder rejection verified offline without real credentials.',
       });
     } else {
       pushFinding({
         category: 'A_ENV',
         status: 'FAIL',
         code: 'ENV_TIER_SEPARATION_FAILED',
-        message: 'Staging vs Production guard rules failed to reject live/placeholder configuration.',
+        message: 'Staging vs Production guard rules failed to reject live, disabled TRUST_PROXY, or placeholder configuration.',
       });
     }
   }
@@ -641,6 +726,12 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
       : mode === 'staging-env'
         ? 1000
         : undefined;
+  const resolvedExpectedGid =
+    options.storageCheck?.expectedGid !== undefined
+      ? options.storageCheck.expectedGid
+      : mode === 'staging-env'
+        ? 1000
+        : undefined;
 
   if (options.storageCheck?.expectedUidError) {
     pushFinding({
@@ -648,6 +739,14 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
       status: 'FAIL',
       code: 'INVALID_EXPECTED_UID',
       message: options.storageCheck.expectedUidError,
+    });
+  }
+  if (options.storageCheck?.expectedGidError) {
+    pushFinding({
+      category: 'B_STORAGE',
+      status: 'FAIL',
+      code: 'INVALID_EXPECTED_GID',
+      message: options.storageCheck.expectedGidError,
     });
   }
 
@@ -670,9 +769,14 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
           'Staging preflight requires --data-dir=<absolute-host-path> (e.g. /var/lib/videorisk-staging/data); storage verification cannot be skipped.',
       });
     } else {
-      dataDirVerified = checkDirectorySafety(rawDataDir, 'Staging dataDir', findings, resolvedExpectedUid, {
-        requireAbsolute: true,
-      });
+      dataDirVerified = checkDirectorySafety(
+        rawDataDir,
+        'Staging dataDir',
+        findings,
+        resolvedExpectedUid,
+        resolvedExpectedGid,
+        { requireAbsolute: true }
+      );
     }
 
     if (!uploadsDirProvided) {
@@ -689,15 +793,28 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
         'Staging uploadsDir',
         findings,
         resolvedExpectedUid,
+        resolvedExpectedGid,
         { requireAbsolute: true }
       );
     }
   } else {
     if (dataDirProvided) {
-      dataDirVerified = checkDirectorySafety(rawDataDir, 'Staging dataDir', findings, resolvedExpectedUid);
+      dataDirVerified = checkDirectorySafety(
+        rawDataDir,
+        'Staging dataDir',
+        findings,
+        resolvedExpectedUid,
+        resolvedExpectedGid
+      );
     }
     if (uploadsDirProvided) {
-      uploadsDirVerified = checkDirectorySafety(rawUploadsDir, 'Staging uploadsDir', findings, resolvedExpectedUid);
+      uploadsDirVerified = checkDirectorySafety(
+        rawUploadsDir,
+        'Staging uploadsDir',
+        findings,
+        resolvedExpectedUid,
+        resolvedExpectedGid
+      );
     }
   }
 
@@ -890,13 +1007,13 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
   const verifiedHostStorage: string[] = [];
   if (dataDirVerified && uploadsDirVerified) {
     verifiedHostStorage.push(
-      `Host persistent storage directories verified non-symlink, non-world-writable (0750/0700), R/W/X accessible, and owned by UID ${resolvedExpectedUid ?? 'any'}`
+      `Host persistent storage directories verified non-symlink, strict 0750/0700 mode, R/W/X accessible, and owned by UID ${resolvedExpectedUid ?? 'any'}:GID ${resolvedExpectedGid ?? 'any'}`
     );
   }
 
   const notVerifiedCloudHost: string[] = [
     'Real Cloud Host provisioning (replicas: 1 container host)',
-    ...(dataDirVerified && uploadsDirVerified && resolvedExpectedUid === 1000
+    ...(dataDirVerified && uploadsDirVerified && resolvedExpectedUid === 1000 && resolvedExpectedGid === 1000
       ? [
           'Underlying Cloud Host block-volume filesystem type (confirm durable POSIX local/block disk, non-NFS, matching container mounts)',
         ]
@@ -920,6 +1037,7 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
       dataDirProvided,
       uploadsDirProvided,
       expectedUid: resolvedExpectedUid ?? null,
+      expectedGid: resolvedExpectedGid ?? null,
       dataDirVerified,
       uploadsDirVerified,
     },
@@ -935,6 +1053,11 @@ export function runStagingPreflight(options: StagingPreflightOptions = {}): Stag
   };
 }
 
+/**
+ * CLI Entrypoint:
+ * Supports --mode=offline|staging-env, --data-dir=<path>, --uploads-dir=<path>,
+ * --expected-uid=<uid> (default 1000 in staging-env), --expected-gid=<gid> (default 1000 in staging-env), --json.
+ */
 export function runStagingPreflightCli(
   args = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env
@@ -944,6 +1067,8 @@ export function runStagingPreflightCli(
   let uploadsDir: string | undefined;
   let expectedUid: number | undefined;
   let expectedUidError: string | undefined;
+  let expectedGid: number | undefined;
+  let expectedGidError: string | undefined;
 
   for (const arg of args) {
     if (arg === '--mode=staging-env') mode = 'staging-env';
@@ -962,6 +1087,18 @@ export function runStagingPreflightCli(
           expectedUid = parsed;
         }
       }
+    } else if (arg.startsWith('--expected-gid=')) {
+      const rawGid = arg.slice('--expected-gid='.length).trim();
+      if (!/^(0|[1-9]\d*)$/.test(rawGid)) {
+        expectedGidError = `Invalid --expected-gid='${rawGid}'; expected a non-negative integer GID (e.g. --expected-gid=1000).`;
+      } else {
+        const parsed = Number(rawGid);
+        if (!Number.isSafeInteger(parsed)) {
+          expectedGidError = `Invalid --expected-gid='${rawGid}'; value exceeds safe integer range.`;
+        } else {
+          expectedGid = parsed;
+        }
+      }
     }
   }
 
@@ -974,6 +1111,8 @@ export function runStagingPreflightCli(
       uploadsDir,
       expectedUid,
       expectedUidError,
+      expectedGid,
+      expectedGidError,
     },
   });
 

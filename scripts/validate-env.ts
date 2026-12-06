@@ -591,6 +591,13 @@ export function validateBillingConfiguration(
       variable: 'TRUST_PROXY',
       message: trustProxyCheck.error || 'Invalid TRUST_PROXY syntax.',
     });
+  } else if ((isStagingTarget || mode === 'staging') && trustProxyCheck.mode === 'disabled') {
+    issues.push({
+      type: 'ERROR',
+      variable: 'TRUST_PROXY',
+      message:
+        "Staging requires an explicit trusted-proxy configuration (e.g. TRUST_PROXY='1', 'loopback', or trusted proxy CIDR); unset, empty, or 'false' values are rejected.",
+    });
   } else if (trustProxyCheck.warning) {
     issues.push({
       type: 'WARNING',

@@ -297,6 +297,7 @@ export async function runProductionReadinessTests(): Promise<void> {
       STRIPE_SECRET_KEY: 'sk_test_stagingKey1234567890abcdef',
       STRIPE_WEBHOOK_SECRET: 'whsec_stagingSecret1234567890abcdef',
       APP_BASE_URL: 'https://staging.videorisk.com',
+      TRUST_PROXY: '1',
       MEDIA_TOKEN_SECRET: 'vr_staging_media_secret_0123456789abcdef_strong',
     };
 
@@ -307,6 +308,23 @@ export async function runProductionReadinessTests(): Promise<void> {
     assert.strictEqual(stagingSec.hasConflict, false, 'C.1d Valid staging config has zero conflicts');
     assert.strictEqual(validateBillingConfiguration('staging', validStagingEnv).valid, true, 'C.1e validateBillingConfiguration(--mode=staging) passes');
     assert.strictEqual(validateBillingConfiguration('production', validStagingEnv).valid, false, 'C.1f Staging config is rejected when evaluated as --mode=production');
+
+    // Staging MUST reject disabled TRUST_PROXY (unset, empty, or 'false')
+    for (const [label, tpVal] of [
+      ['unset', undefined],
+      ['empty', ''],
+      ['false', 'false'],
+    ] as Array<[string, string | undefined]>) {
+      const tpEnv: NodeJS.ProcessEnv = { ...validStagingEnv };
+      if (tpVal === undefined) delete tpEnv.TRUST_PROXY;
+      else tpEnv.TRUST_PROXY = tpVal;
+      const tpRes = validateBillingConfiguration('staging', tpEnv);
+      assert.strictEqual(tpRes.valid, false, `C.1f2 Staging validation rejects TRUST_PROXY (${label})`);
+      assert.ok(
+        tpRes.issues.some((i) => i.type === 'ERROR' && i.variable === 'TRUST_PROXY'),
+        `C.1f3 Staging validation emits TRUST_PROXY ERROR (${label})`
+      );
+    }
 
     // SMTP consistency in validateBillingConfiguration & resolveSmtpConfiguration across staging, prod, dev & test
     const validProdEnv: NodeJS.ProcessEnv = {

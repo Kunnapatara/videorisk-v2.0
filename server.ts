@@ -6,7 +6,9 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { apiRouter, configureTrustProxy, secureUploadsHandler, validateAndGetMediaTokenSecret } from './src/server/routes/api';
 import { isProductionEnvironment } from './src/server/config/environment';
+import { jobOrchestrator } from './src/server/pipeline/jobOrchestrator';
 import { retentionService } from './src/server/services/retentionService';
+import { storage } from './src/server/storage';
 
 dotenv.config();
 
@@ -192,6 +194,149 @@ export async function createServerApp(options?: ServerAppOptions) {
   return { app, isProd, viteMiddlewareAttached, closeViteServer };
 }
 
+export interface GracefulShutdownOptions {
+  server: {
+    close: (cb?: (err?: Error) => void) => unknown;
+    closeIdleConnections?: () => void;
+  };
+  closeViteServer?: () => Promise<void>;
+  stopRetentionScheduler?: () => void;
+  orchestrator?: {
+    beginShutdown?: () => void;
+    stopWorker: () => void;
+    drainActiveJobs: (timeoutMs?: number) => Promise<{ drained: boolean; remainingJobs: number }>;
+  };
+  storageRepo?: {
+    close?: () => Promise<void>;
+  };
+  shutdownTimeoutMs?: number;
+  jobDrainTimeoutMs?: number;
+  onExit?: (code: number) => void;
+}
+
+export function createGracefulShutdownHandler(options: GracefulShutdownOptions) {
+  const {
+    server,
+    closeViteServer,
+    stopRetentionScheduler = () => retentionService.stopScheduler(),
+    orchestrator = jobOrchestrator,
+    storageRepo = storage,
+    shutdownTimeoutMs = 10000,
+    jobDrainTimeoutMs = 8000,
+    onExit = (code: number) => process.exit(code),
+  } = options;
+
+  let shutdownPromise: Promise<void> | null = null;
+  let exited = false;
+  const exitOnce = (code: number) => {
+    if (exited) return;
+    exited = true;
+    onExit(code);
+  };
+
+  return (signal: string): Promise<void> => {
+    if (shutdownPromise) {
+      console.log(`[VideoRisk Server] Duplicate ${signal} received; graceful shutdown already in progress.`);
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      console.log(`[VideoRisk Server] Received ${signal}. Initiating graceful shutdown...`);
+      let hasError = false;
+
+      const forceExitTimer = setTimeout(() => {
+        console.error(`[VideoRisk Server] Graceful shutdown timed out after ${shutdownTimeoutMs}ms. Forcing exit.`);
+        exitOnce(1);
+      }, shutdownTimeoutMs);
+      if (forceExitTimer.unref) forceExitTimer.unref();
+
+      try {
+        try {
+          stopRetentionScheduler();
+        } catch (err: any) {
+          hasError = true;
+          console.error('[VideoRisk Server] Error stopping retention scheduler during shutdown:', err?.message || err);
+        }
+
+        try {
+          if (typeof orchestrator.beginShutdown === 'function') {
+            orchestrator.beginShutdown();
+          } else {
+            orchestrator.stopWorker();
+          }
+        } catch (err: any) {
+          hasError = true;
+          console.error('[VideoRisk Server] Error stopping JobOrchestrator worker during shutdown:', err?.message || err);
+        }
+
+        const httpClosePromise = new Promise<void>((resolve, reject) => {
+          try {
+            server.close((err?: any) => {
+              if (err && err.code !== 'ERR_SERVER_NOT_RUNNING') {
+                reject(err);
+                return;
+              }
+              resolve();
+            });
+            server.closeIdleConnections?.();
+          } catch (err) {
+            reject(err);
+          }
+        });
+
+        const drainPromise = orchestrator.drainActiveJobs(jobDrainTimeoutMs);
+
+        const [httpResult, drainResult] = await Promise.allSettled([httpClosePromise, drainPromise]);
+
+        if (httpResult.status === 'rejected') {
+          hasError = true;
+          console.error('[VideoRisk Server] Error closing HTTP server during shutdown:', httpResult.reason);
+        }
+
+        if (drainResult.status === 'rejected') {
+          hasError = true;
+          console.error('[VideoRisk Server] Error draining JobOrchestrator active jobs during shutdown:', drainResult.reason);
+        } else if (!drainResult.value.drained) {
+          hasError = true;
+          console.warn(
+            `[VideoRisk Server] JobOrchestrator drain timed out with ${drainResult.value.remainingJobs} active job(s) remaining.`
+          );
+        }
+
+        if (closeViteServer) {
+          try {
+            await closeViteServer();
+          } catch (err: any) {
+            hasError = true;
+            console.error('[VideoRisk Server] Error closing Vite dev server during shutdown:', err?.message || err);
+          }
+        }
+
+        if (typeof storageRepo?.close === 'function') {
+          try {
+            await storageRepo.close();
+          } catch (err: any) {
+            hasError = true;
+            console.error('[VideoRisk Server] Error closing SQLite storage during shutdown:', err?.message || err);
+          }
+        }
+
+        if (hasError) {
+          console.error('[VideoRisk Server] Graceful shutdown finished with errors.');
+          exitOnce(1);
+        } else {
+          console.log('[VideoRisk Server] HTTP server, worker, and SQLite storage closed cleanly.');
+          exitOnce(0);
+        }
+      } finally {
+        clearTimeout(forceExitTimer);
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 async function startServer() {
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
   const { app, isProd, viteMiddlewareAttached, closeViteServer } = await createServerApp({ env: process.env });
@@ -201,30 +346,19 @@ async function startServer() {
     retentionService.startScheduler();
   });
 
-  // Graceful shutdown handling for operational restarts and deployments
-  const gracefulShutdown = (signal: string) => {
-    console.log(`[VideoRisk Server] Received ${signal}. Initiating graceful shutdown...`);
-    retentionService.stopScheduler();
-    server.close(async () => {
-      try {
-        if (closeViteServer) {
-          await closeViteServer();
-        }
-      } catch {}
-      console.log('[VideoRisk Server] HTTP server closed cleanly.');
-      process.exit(0);
-    });
-    // Force shutdown after 10 seconds if lingering sockets exist
-    setTimeout(() => {
-      console.error('[VideoRisk Server] Graceful shutdown timed out after 10s. Forcing exit.');
-      process.exit(1);
-    }, 10000).unref();
-  };
+  const gracefulShutdown = createGracefulShutdownHandler({
+    server,
+    closeViteServer,
+  });
 
-  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => {
+    void gracefulShutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void gracefulShutdown('SIGINT');
+  });
 
-  return { server, app, isProd, viteMiddlewareAttached, closeViteServer };
+  return { server, app, isProd, viteMiddlewareAttached, closeViteServer, gracefulShutdown };
 }
 
 // Start server when executed directly as entrypoint

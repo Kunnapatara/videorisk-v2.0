@@ -856,6 +856,35 @@ export async function runConfigIntegrityRemediationTests(): Promise<void> {
       assert.strictEqual(prodBadProxy.valid, false);
       assert(prodBadProxy.issues.some((i) => i.type === 'ERROR' && i.variable === 'TRUST_PROXY'));
 
+      const stagingBaseForProxy: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        DEPLOYMENT_ENV: 'staging',
+        PAYMENT_MODE: 'test',
+        PAYMENT_PROVIDER: 'stripe',
+        STRIPE_SECRET_KEY: 'sk_test_validtestkey123456',
+        STRIPE_WEBHOOK_SECRET: 'whsec_validwebhooksecret123456',
+        APP_BASE_URL: 'https://staging.videorisk.com',
+        MEDIA_TOKEN_SECRET: '0123456789abcdef0123456789abcdef',
+        PATH: baselineEnv.PATH,
+      };
+      for (const badStagingProxy of [undefined, '', 'false']) {
+        const envForCheck: NodeJS.ProcessEnv = { ...stagingBaseForProxy };
+        if (badStagingProxy !== undefined) envForCheck.TRUST_PROXY = badStagingProxy;
+        const res = validateBillingConfiguration('staging', envForCheck);
+        assert.strictEqual(res.valid, false, `Staging must fail when TRUST_PROXY is ${String(badStagingProxy)}`);
+        assert(
+          res.issues.some((i) => i.type === 'ERROR' && i.variable === 'TRUST_PROXY'),
+          `Staging must emit TRUST_PROXY ERROR when TRUST_PROXY=${String(badStagingProxy)}`
+        );
+      }
+      for (const validStagingProxy of ['1', 'loopback', '10.0.0.0/8, 172.16.0.0/12']) {
+        const res = validateBillingConfiguration('staging', {
+          ...stagingBaseForProxy,
+          TRUST_PROXY: validStagingProxy,
+        });
+        assert.strictEqual(res.valid, true, `Staging must accept valid TRUST_PROXY='${validStagingProxy}'`);
+      }
+
       // Optional tools unconfigured -> NOT CONFIGURED without failing validation
       const cleanProdResult = validateBillingConfiguration('production', { ...cleanProdBase });
       assert.strictEqual(cleanProdResult.valid, true, 'Clean prod without optional OCR/Whisper/Music still passes');
