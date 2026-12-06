@@ -144,7 +144,9 @@ export class SqliteStorageRepository implements IStorageRepository {
   private env: NodeJS.ProcessEnv;
   private txQueue: Promise<void> = Promise.resolve();
   private closePromise: Promise<void> | null = null;
+  private isClosing = false;
   private isClosed = false;
+  private activeTopLevelTxCount = 0;
   private static asyncLocalStorage = new AsyncLocalStorage<{ depth: number }>();
 
   constructor(customPath?: string, env: NodeJS.ProcessEnv = process.env) {
@@ -177,6 +179,15 @@ export class SqliteStorageRepository implements IStorageRepository {
 
   public async runTransaction<T>(operation: (context: any) => T | Promise<T>): Promise<T> {
     const parentTx = SqliteStorageRepository.asyncLocalStorage.getStore();
+    if (!parentTx) {
+      if (this.isClosed || this.isClosing) {
+        throw new Error(
+          `Cannot start SQLite transaction on ${this.dbPath}: storage is ${this.isClosed ? 'closed' : 'closing'}`
+        );
+      }
+    } else if (this.isClosed) {
+      throw new Error(`Cannot execute nested SQLite transaction on ${this.dbPath}: storage is closed`);
+    }
 
     const mutatedUsers = new Map<string, any>();
     const usersProxy = new Proxy({}, {
@@ -482,9 +493,14 @@ export class SqliteStorageRepository implements IStorageRepository {
       const nextLock = new Promise<void>(r => { releaseLock = r; });
       const currentQueue = this.txQueue;
       this.txQueue = currentQueue.then(() => nextLock);
-      await currentQueue;
+      this.activeTopLevelTxCount++;
 
       try {
+        await currentQueue;
+        if (this.isClosed) {
+          throw new Error(`Cannot begin SQLite transaction on ${this.dbPath}: storage is already closed`);
+        }
+
         return await SqliteStorageRepository.asyncLocalStorage.run({ depth: 1 }, async () => {
           this.db.exec('BEGIN IMMEDIATE;');
           try {
@@ -498,6 +514,7 @@ export class SqliteStorageRepository implements IStorageRepository {
           }
         });
       } finally {
+        this.activeTopLevelTxCount--;
         releaseLock();
       }
     } else {
@@ -1379,45 +1396,75 @@ export class SqliteStorageRepository implements IStorageRepository {
     seedUser('user_free', 'free@videorisk.com', 'free', 10, 'free123');
   }
 
-  public async close(): Promise<void> {
+  public close(options?: { timeoutMs?: number }): Promise<void> {
+    if (this.isClosed) {
+      return this.closePromise ?? Promise.resolve();
+    }
     if (this.closePromise) {
       return this.closePromise;
     }
 
-    this.closePromise = (async () => {
+    // Stop accepting new top-level transactions immediately once close begins
+    this.isClosing = true;
+
+    const drainTimeoutMs =
+      typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
+        ? options.timeoutMs
+        : 5000;
+
+    let activeClosePromise: Promise<void> | undefined;
+    activeClosePromise = (async () => {
       try {
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        const queueDone = this.txQueue.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          }
+        );
+
         await Promise.race([
-          this.txQueue.catch(() => {}),
+          queueDone,
           new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 2000);
-            if (timer.unref) timer.unref();
+            timer = setTimeout(resolve, drainTimeoutMs);
           }),
         ]);
-      } catch {
-        // Proceed to checkpoint/close safely
-      }
+        if (timer) clearTimeout(timer);
 
-      if (this.isClosed) {
-        return;
-      }
-      this.isClosed = true;
-
-      try {
-        if (this.dbPath !== ':memory:') {
-          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        if (!settled || this.activeTopLevelTxCount > 0) {
+          throw new Error(
+            `Cannot safely close SQLite database ${this.dbPath}: ${Math.max(this.activeTopLevelTxCount, 1)} accepted transaction(s) did not settle within ${drainTimeoutMs}ms; database left open.`
+          );
         }
-      } catch (err: any) {
-        console.warn('[SqliteStorage] WAL checkpoint during close failed:', err?.message || err);
-      }
 
-      try {
+        if (this.dbPath !== ':memory:') {
+          const checkpointResult = this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE);').get() as
+            | { busy?: number; log?: number; checkpointed?: number }
+            | undefined;
+          if (checkpointResult && typeof checkpointResult.busy === 'number' && checkpointResult.busy !== 0) {
+            throw new Error(
+              `SQLite WAL checkpoint before close remained busy (busy=${checkpointResult.busy}, log=${checkpointResult.log ?? 'unknown'}, checkpointed=${checkpointResult.checkpointed ?? 'unknown'}); database left open.`
+            );
+          }
+        }
+
         this.db.close();
-      } catch {
-        // Ignored if already closed
+        this.isClosed = true;
+      } catch (err: any) {
+        if (!this.isClosed && this.closePromise === activeClosePromise) {
+          // Allow callers to retry close once blocking transactions or locks clear, while keeping isClosing=true
+          this.closePromise = null;
+        }
+        console.error('[SqliteStorage] Unsafe or failed close:', err?.message || err);
+        throw err;
       }
     })();
 
-    return this.closePromise;
+    this.closePromise = activeClosePromise;
+    return activeClosePromise;
   }
 
   // -------------------------------------------------------------

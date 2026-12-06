@@ -49,6 +49,7 @@ export interface JobOrchestratorPipelineDeps {
 export class JobOrchestrator {
   private activeJobs = new Set<string>();
   private activeExecutions = new Set<Promise<void>>();
+  private activePolls = new Set<Promise<void>>();
   private workerId = `worker_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
   private isWorkerRunning = false;
   private isShuttingDown = false;
@@ -137,16 +138,16 @@ export class JobOrchestrator {
     this.beginShutdown();
 
     const deadline = Date.now() + Math.max(0, timeoutMs);
-    while (this.activeExecutions.size > 0 || this.currentRunningCount > 0) {
+    while (this.activeExecutions.size > 0 || this.currentRunningCount > 0 || this.activePolls.size > 0) {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
         return {
           drained: false,
-          remainingJobs: this.getActiveJobCount(),
+          remainingJobs: this.getActiveJobCount() + this.activePolls.size,
         };
       }
 
-      const pending = Array.from(this.activeExecutions);
+      const pending = [...this.activeExecutions, ...this.activePolls];
       if (pending.length === 0) {
         await this.sleep(Math.min(25, remainingMs));
         continue;
@@ -157,7 +158,6 @@ export class JobOrchestrator {
         Promise.allSettled(pending),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, remainingMs);
-          if (timer.unref) timer.unref();
         }),
       ]);
       if (timer) clearTimeout(timer);
@@ -200,18 +200,66 @@ export class JobOrchestrator {
     if (!this.isWorkerRunning || this.isShuttingDown) {
       return;
     }
-    setImmediate(() => this.pollQueue());
+    setImmediate(() => {
+      if (!this.isWorkerRunning || this.isShuttingDown) {
+        return;
+      }
+      void this.pollQueue();
+    });
   }
 
-  private async pollQueue(): Promise<void> {
+  private pollQueue(): Promise<void> {
     if (!this.isWorkerRunning || this.isShuttingDown) {
+      return Promise.resolve();
+    }
+
+    const pollPromise = this.runPollLoop();
+    this.activePolls.add(pollPromise);
+    pollPromise.finally(() => {
+      this.activePolls.delete(pollPromise);
+    });
+    return pollPromise;
+  }
+
+  private async releaseClaimedJobOnShutdown(job: JobQueueRecord): Promise<void> {
+    const leaseToken = job.leaseToken || undefined;
+    if (!leaseToken || job.lockedBy !== this.workerId) {
+      console.warn(
+        `[JobOrchestrator] Shutdown raced with claim for job ${job.id}, but valid worker lease ownership was unavailable (lockedBy=${job.lockedBy ?? 'none'}); leaving lease expiry recovery to recoverStaleJobs.`
+      );
       return;
     }
 
+    try {
+      await this.storageRepo.queue.failJob(
+        job.id,
+        'Worker shutdown requested before job execution began',
+        true,
+        0,
+        this.workerId,
+        leaseToken
+      );
+      console.info(
+        `[JobOrchestrator] Released claimed job ${job.id} (scan=${job.scanId}) back to RETRYABLE because shutdown started during claim.`
+      );
+    } catch (err: any) {
+      console.warn(
+        `[JobOrchestrator] Failed to explicitly release claimed job ${job.id} during shutdown; stale lease recovery will reclaim it:`,
+        err?.message || err
+      );
+    }
+  }
+
+  private async runPollLoop(): Promise<void> {
     while (this.isWorkerRunning && !this.isShuttingDown && this.currentRunningCount < this.maxConcurrentJobs) {
       try {
         const job = await this.storageRepo.queue.claimNextJob(this.workerId, 60000);
         if (!job) break;
+
+        if (!this.isWorkerRunning || this.isShuttingDown) {
+          await this.releaseClaimedJobOnShutdown(job);
+          break;
+        }
 
         this.currentRunningCount++;
         this.activeJobs.add(job.scanId);
